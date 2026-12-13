@@ -1,0 +1,134 @@
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { isAbsolute } from "node:path";
+
+// Only forward explicitly selected business credentials and configuration.
+// No fallback to a personal Anthropic key or an inherited provider selector.
+const allowed = new Set([
+  "PATH",
+  "HOME",
+  "CLAUDE_CONFIG_DIR",
+  "AWS_REGION",
+  "AWS_PROFILE",
+  "AWS_CONFIG_FILE",
+  "AWS_SHARED_CREDENTIALS_FILE",
+  "AWS_ACCESS_KEY_ID",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "AWS_EC2_METADATA_DISABLED",
+  "AWS_MAX_ATTEMPTS",
+  "CLAUDE_CODE_MAX_RETRIES",
+  "AWS_ENDPOINT_URL_BEDROCK",
+  "ANTHROPIC_BEDROCK_BASE_URL",
+]);
+
+function environment(env) {
+  for (const key of Object.keys(env)) {
+    if (!allowed.has(key))
+      throw new Error("Unexpected provider environment key");
+  }
+  if (
+    !isAbsolute(env.HOME) ||
+    !isAbsolute(env.CLAUDE_CONFIG_DIR) ||
+    !env.AWS_REGION
+  ) {
+    throw new Error(
+      "Explicit home, Claude configuration and AWS region required",
+    );
+  }
+  return {
+    ...env,
+    CLAUDE_CODE_USE_BEDROCK: "1",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+  };
+}
+
+// A Query is owned by one daemon turn. The caller drains messages() and
+// closes the handle on shutdown. An interrupt acknowledgement alone does
+// not establish a final status.
+export function start({ cwd, env, model, prompt, resume, tools, decide }) {
+  if (
+    !isAbsolute(cwd) ||
+    !model?.trim() ||
+    !prompt?.trim() ||
+    !Array.isArray(tools)
+  ) {
+    throw new Error("Explicit cwd, model, prompt and tool list required");
+  }
+  let closed = false;
+  let stopping = false;
+  const q = query({
+    prompt,
+    options: {
+      cwd,
+      env: environment(env),
+      model,
+      resume,
+      tools,
+      settingSources: [],
+      strictMcpConfig: true,
+      permissionMode: "default",
+      canUseTool: async (name, input, context) => {
+        const deny = { behavior: "deny", message: "No active approval" };
+        if (closed || stopping || !decide || context.signal.aborted)
+          return deny;
+        try {
+          const approved = await decide(
+            name,
+            structuredClone(input),
+            context.signal,
+          );
+          if (
+            approved === true &&
+            !closed &&
+            !stopping &&
+            !context.signal.aborted
+          ) {
+            return { behavior: "allow", updatedInput: input };
+          }
+        } catch {
+          // Approval transport errors cannot authorize the tool.
+        }
+        return deny;
+      },
+    },
+  });
+  function close() {
+    if (!closed) {
+      closed = true;
+      q.close();
+    }
+  }
+  return {
+    close,
+    async interrupt() {
+      if (closed || stopping) return;
+      stopping = true;
+      await q.interrupt();
+    },
+    async *messages() {
+      try {
+        for await (const message of q) {
+          if (message.type !== "result") {
+            yield { type: "message", message };
+            continue;
+          }
+          // Bedrock auth failures may have subtype "success" with is_error.
+          const ok =
+            message.subtype === "success" && message.is_error === false;
+          yield {
+            type: "result",
+            status: ok ? "completed" : "failed",
+            interruptRequested: stopping,
+            sessionId: message.session_id,
+            message,
+          };
+          return;
+        }
+        throw new Error("Claude stream closed without a result");
+      } finally {
+        close();
+      }
+    },
+  };
+}
