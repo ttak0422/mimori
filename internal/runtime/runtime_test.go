@@ -17,7 +17,6 @@ func TestManagedThread(t *testing.T) {
 while IFS= read -r line; do
  case "$line" in
  *'"id":"init"'*) echo '{"id":"init","result":{}}';;
- *'"id":"auth"'*) echo '{"id":"auth","result":{"account":{"type":"chatgpt"}}}';;
  *'"id":"thread"'*) echo '{"id":"thread","result":{"thread":{"id":"native"}}}';;
  *'"id":"turn"'*)
  echo '{"id":"turn","result":{"turn":{"id":"t"}}}'

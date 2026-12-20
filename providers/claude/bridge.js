@@ -70,7 +70,7 @@ async function ask(items, signal) {
   return Object.fromEntries(answers);
 }
 
-async function run({ provider, cli, prompt, resume, model }) {
+function legacyProcessEnv(provider) {
   const env = {};
   const keys = ["PATH", "HOME", "CLAUDE_CONFIG_DIR"];
   if (provider === "bedrock")
@@ -90,9 +90,13 @@ async function run({ provider, cli, prompt, resume, model }) {
       "CLAUDE_CODE_MAX_RETRIES",
     );
   for (const key of keys) if (process.env[key]) env[key] = process.env[key];
+  return env;
+}
+
+async function run({ provider, cli, prompt, resume, model }) {
   handle = start({
     cwd: process.cwd(),
-    env,
+    env: provider === "claude-code" ? undefined : legacyProcessEnv(provider),
     provider,
     cli,
     prompt,
@@ -103,9 +107,17 @@ async function run({ provider, cli, prompt, resume, model }) {
     tools: ["Read", "Glob", "Grep", "Edit", "Write", "Bash", "AskUserQuestion"],
   });
   let streamed = false;
+  let hasText = false;
+  function writeText(text) {
+    if (text.trim()) hasText = true;
+    send({ kind: "text", text });
+  }
   for await (const event of handle.messages()) {
     const m = event.message;
     if (event.type === "result") {
+      // The terminal result can be the only source of answer text.
+      if (event.status === "completed" && !hasText && m.result)
+        writeText(m.result);
       send({
         kind: "end",
         id: event.sessionId,
@@ -126,13 +138,13 @@ async function run({ provider, cli, prompt, resume, model }) {
         e.delta.text
       ) {
         streamed = true;
-        send({ kind: "text", text: e.delta.text });
+        writeText(e.delta.text);
       }
     } else if (m.type === "assistant") {
       // The SDK repeats complete text blocks after streaming their deltas.
       for (const part of m.message.content) {
-        if (part.type === "text")
-          send({ kind: "text", text: (streamed ? "" : part.text) + "\n" });
+        if (part.type === "text" && (streamed || part.text))
+          writeText((streamed ? "" : part.text) + "\n");
         if (part.type === "tool_use")
           send({ kind: "activity", text: part.name });
       }

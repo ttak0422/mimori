@@ -52,6 +52,7 @@ def stop_daemon(home):
 def check(home, args):
     (home / "project").mkdir()
     (home / "bin").mkdir()
+    (home / "alias").symlink_to(home / "state", target_is_directory=True)
     codex = home / "bin/codex"
     codex.write_text(f"#!{sys.executable}\n" + (here / "codex.py").read_text())
     codex.chmod(0o700)
@@ -60,7 +61,9 @@ def check(home, args):
 
     def editor(step, expected):
         env = dict(HOME=home, PATH=codex.parent, NVIM_APPNAME=f"nvim-{step}",
+                   FIXTURE_PROVIDER_KEY="test-only",
                    MIMORI_TEST_HOST=args.host.resolve(), MIMORI_TEST_STEP=step,
+                   MIMORI_STATE_DIR=home / ("alias" if step == "approve" else "state"),
                    MIMORI_TEST_CLAUDE="1" if args.with_claude else "0",
                    MIMORI_TEST_GODA=args.goda.resolve(), MIMORI_TEST_PLUGIN=args.plugin.resolve())
         subprocess.run([nvim, "--headless", "-u", "NONE", "-i", "NONE", "-n",

@@ -18,14 +18,17 @@ vim.ui.select = function(items, _, choose)
     error("unexpected harness prompt on resume")
   end
 end
-vim.fn.confirm = function(_, options)
+vim.fn.confirm = function(message, options)
   confirmations = confirmations + 1
   assert(options:find(step == "approve" and "Allow" or "Stop"), options)
+  if step == "approve" then
+    assert(message:find("example.lua", 1, true) and message:find("+fixture-approval", 1, true))
+    assert(not message:find("+obsolete", 1, true))
+  end
   return 1
 end
 mimori.setup({
   binary = env.MIMORI_TEST_HOST,
-  state_dir = env.HOME .. "/state",
   history = true,
 })
 
@@ -66,7 +69,7 @@ local function change_harness(cancel)
     for i, item in ipairs(items) do
       offered[item.provider] = i
     end
-    local index = offered.claude
+    local index = offered["claude-code"]
     if cancel then
       choose(nil)
     else
@@ -78,13 +81,17 @@ local function change_harness(cancel)
     return offered ~= nil
   end)
   vim.ui.select = picker
-  assert(offered.codex and offered.claude and not offered.bedrock, vim.inspect(offered))
+  assert(
+    offered.codex and offered["claude-code"] and not offered.claude and not offered.bedrock,
+    vim.inspect(offered)
+  )
 end
 
 local saved = env.HOME .. "/thread-id"
 if step == "start" then
   submit("MimoriNew first")
   chat("waiting", "fixture-approval")
+  assert(text():find("example.lua", 1, true) and not text():find("+obsolete", 1, true))
   assert(text():find("stream-begin", 1, true), "missing delta before approval")
   assert(choices == 1 and thread().ref.profile == "codex")
   local snapshot = status.snapshot()
@@ -108,6 +115,7 @@ else
     assert(thread().questions == 1 and thread().approvals == 0)
     vim.fn.feedkeys("y", "xt")
     chat("completed", "stream-end")
+    assert(not text():find("fixture-approval", 1, true), "approval leaked into saved chat")
     assert(choices == 1 and thread().unread)
     vim.fn.feedkeys("m", "xt")
     await("mark read", function()

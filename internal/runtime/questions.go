@@ -41,10 +41,12 @@ func (r *run) register(p *prompt) string {
 	return p.ID
 }
 
+const maxApprovalText = 65536
+
 func (r *run) ask(text string) (string, <-chan bool) {
 	ch := make(chan bool, 1)
 	p := &prompt{Approval: Approval{Text: text}, approval: ch}
-	if len(text) > 65536 || r.register(p) == "" {
+	if len(text) > maxApprovalText || r.register(p) == "" {
 		ch <- false
 		return "", ch
 	}

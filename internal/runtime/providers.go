@@ -27,7 +27,28 @@ func env(keys ...string) []string {
 	return out
 }
 
+var interruptGrace = 10 * time.Second
+
+// Let the harness acknowledge a normal interrupt. If a pipe write is
+// blocked, the event loop cannot observe either the stop or a timeout.
+// Watch the turn independently and force-close the transport at the limit.
+func (r *run) watchInterrupt(transport context.Context, forceClose func()) func() bool {
+	grace := interruptGrace
+	return context.AfterFunc(r.ctx, func() {
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-transport.Done():
+		case <-timer.C:
+			forceClose()
+		}
+	})
+}
+
 func (r *run) codex(prompt string) (turn.Status, error) {
+	if r.ctx.Err() != nil {
+		return turn.Interrupted, nil
+	}
 	bin, err := exec.LookPath("codex")
 	if err != nil {
 		return turn.Failed, errors.New("codex not found in PATH")
@@ -38,13 +59,17 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 		Binary: bin, Dir: r.s.Cwd,
 		// Expose request_user_input in default mode without changing config.toml.
 		Overrides: []string{"features.default_mode_request_user_input=true"},
-		Env: env("HOME", "PATH", "USER", "TMPDIR", "LANG", "CODEX_HOME", "TERM", "SHELL",
-			"XDG_CONFIG_HOME", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY"),
+		// Codex resolves its own provider and any environment keys named in its config.
+		Env: append(os.Environ(), "PWD="+r.s.Cwd),
 	})
 	if err != nil {
 		return turn.Failed, err
 	}
 	defer p.Close()
+	defer r.watchInterrupt(ctx, func() { cancel(); p.Close() })()
+	if r.ctx.Err() != nil {
+		return turn.Interrupted, nil
+	}
 	frames := make(chan cx.Frame)
 	go func() {
 		defer close(frames)
@@ -73,12 +98,19 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 	defer deadline.Stop()
 	var native, tid string
 	seen := map[string]bool{}
+	patches := filePatches{}
+	decline := func(id, reason string) error {
+		r.write("\n[File change declined: " + reason + "]\n")
+		return p.Send(cx.Frame{ID: json.RawMessage(id), Result: raw(fields{"decision": "decline"})})
+	}
 	a := approvals{map[string]string{}, make(chan answer)}
 	stop := r.ctx.Done()
 	stopping := false
 	interrupt := func() error { return send("interrupt", "turn/interrupt", fields{"threadId": native, "turnId": tid}) }
 	for {
 		select {
+		case <-ctx.Done():
+			return turn.Disconnected, errors.New("Codex interrupt timed out")
 		case <-deadline.C:
 			return turn.Disconnected, errors.New("Codex did not confirm the operation")
 		case <-stop:
@@ -87,7 +119,7 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 			if native == "" {
 				return turn.Interrupted, nil
 			}
-			deadline.Reset(10 * time.Second)
+			deadline.Stop()
 			if tid != "" {
 				if err := interrupt(); err != nil {
 					return turn.Disconnected, err
@@ -97,7 +129,7 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 			if !a.live(x) {
 				continue
 			}
-			if err := p.Send(cx.Frame{ID: json.RawMessage(x.id), Result: raw(x.codexResult(stopping))}); err != nil {
+			if err := p.Send(cx.Frame{ID: json.RawMessage(x.id), Result: raw(x.codexResult(r.ctx.Err() != nil))}); err != nil {
 				return turn.Disconnected, err
 			}
 		case f, ok := <-frames:
@@ -111,7 +143,6 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 				}
 				var data struct {
 					Thread, Turn struct{ ID string }
-					Account      struct{ Type string }
 				}
 				if f.Error != nil {
 					var problem struct{ Message string }
@@ -127,12 +158,8 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 				}
 				switch id {
 				case "init":
-					if err = p.Send(cx.Frame{Method: "initialized"}); err == nil {
-						err = send("auth", "account/read", fields{"refreshToken": false})
-					}
-				case "auth":
-					if data.Account.Type != "chatgpt" {
-						return turn.Failed, errors.New("sign in with ChatGPT using codex login first")
+					if err = p.Send(cx.Frame{Method: "initialized"}); err != nil {
+						return turn.Disconnected, err
 					}
 					method := "thread/start"
 					args := fields{"cwd": r.s.Cwd, "sandbox": "workspace-write", "approvalPolicy": "on-request"}
@@ -168,9 +195,12 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 			}
 			var e struct {
 				ThreadID, TurnID, ItemID, Delta string
-				RequestID                       json.RawMessage
-				Item                            struct{ ID, Type, Text, Command string }
-				Turn                            struct {
+				RequestID, Changes              json.RawMessage
+				Item                            struct {
+					ID, Type, Text, Command string
+					Changes                 json.RawMessage
+				}
+				Turn struct {
 					ID, Status string
 					Error      struct{ Message string }
 				}
@@ -180,8 +210,22 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 			}
 			if f.ID != nil {
 				valid := !stopping && native != "" && e.ThreadID == native && tid != "" && e.TurnID == tid
+				if _, duplicate := a.pending[string(f.ID)]; duplicate {
+					return turn.Disconnected, errors.New("duplicate Codex request ID")
+				}
 				switch {
-				case valid && (f.Method == "item/commandExecution/requestApproval" || f.Method == "item/fileChange/requestApproval"):
+				case valid && f.Method == "item/fileChange/requestApproval":
+					patch := patches[e.ItemID]
+					id := string(f.ID)
+					text := patch.approval(f.Params)
+					if text == "" || patch.waiting(&a) {
+						err = decline(id, "no unambiguous, complete patch available")
+					} else {
+						err = a.register(r, id, text, nil)
+						patch.request, patch.local = id, a.pending[id]
+						patches[e.ItemID] = patch
+					}
+				case valid && f.Method == "item/commandExecution/requestApproval":
 					var params any
 					json.Unmarshal(f.Params, &params)
 					b, _ := json.MarshalIndent(params, "", "  ")
@@ -211,6 +255,22 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 			}
 			if e.TurnID != "" && e.TurnID != tid {
 				continue
+			}
+			if tid != "" && e.TurnID == tid {
+				var stale string
+				switch {
+				case f.Method == "item/started" && e.Item.Type == "fileChange":
+					stale = patches.update(r, &a, e.Item.ID, e.Item.Changes)
+				case f.Method == "item/fileChange/patchUpdated":
+					stale = patches.update(r, &a, e.ItemID, e.Changes)
+				case f.Method == "item/completed" && e.Item.Type == "fileChange":
+					stale = patches.update(r, &a, e.Item.ID, nil)
+				}
+				if stale != "" {
+					if err := decline(stale, "the displayed patch changed or expired"); err != nil {
+						return turn.Disconnected, err
+					}
+				}
 			}
 			switch f.Method {
 			case "item/agentMessage/delta":
@@ -249,14 +309,17 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 var node, bridge string
 
 func (r *run) claude(prompt string) (turn.Status, error) {
+	if r.ctx.Err() != nil {
+		return turn.Interrupted, nil
+	}
 	if node == "" || bridge == "" {
 		return turn.Failed, errors.New("Claude support is unavailable in this build")
 	}
 	environment, cli, model, err := r.claudeEnvironment()
+	if r.ctx.Err() != nil {
+		return turn.Interrupted, nil
+	}
 	if err != nil {
-		if r.ctx.Err() != nil {
-			return turn.Interrupted, nil
-		}
 		return turn.Failed, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -276,10 +339,16 @@ func (r *run) claude(prompt string) (turn.Status, error) {
 		return turn.Failed, err
 	}
 	defer func() { in.Close(); cancel(); cmd.Wait() }()
+	defer r.watchInterrupt(ctx, func() { cancel(); in.Close() })()
+	if r.ctx.Err() != nil {
+		return turn.Interrupted, nil
+	}
 	send := json.NewEncoder(in).Encode
-	if err = send(fields{
-		"provider": r.provider, "cli": cli, "model": model, "prompt": prompt, "resume": r.s.Native,
-	}); err != nil {
+	request := fields{"provider": r.provider, "cli": cli, "prompt": prompt, "resume": r.s.Native}
+	if model != "" {
+		request["model"] = model
+	}
+	if err = send(request); err != nil {
 		return turn.Disconnected, err
 	}
 	type event struct {
@@ -305,19 +374,18 @@ func (r *run) claude(prompt string) (turn.Status, error) {
 	}()
 	a := approvals{map[string]string{}, make(chan answer)}
 	stop := r.ctx.Done()
-	var timeout <-chan time.Time
 	for {
 		select {
-		case <-timeout:
+		case <-ctx.Done():
 			return turn.Disconnected, errors.New("Claude interrupt timed out")
 		case <-stop:
 			stop = nil
-			timeout = time.After(10 * time.Second)
 			err = send(fields{"stop": true})
 		case x := <-a.replies:
 			if a.live(x) {
-				reply := fields{"id": x.id, "allow": x.allow && stop != nil}
-				if x.question && stop != nil {
+				live := r.ctx.Err() == nil
+				reply := fields{"id": x.id, "allow": x.allow && live}
+				if x.question && live {
 					reply["answers"] = x.values
 				}
 				err = send(reply)

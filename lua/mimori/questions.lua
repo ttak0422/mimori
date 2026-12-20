@@ -1,19 +1,49 @@
 -- Dismissing the picker leaves the original prompt pending. A denial is
 -- always explicit. Answers stay out of command history and transcript buffers.
 local M = {}
+local api = vim.api
 local function input(q, callback)
   if q.Secret then
     local ok, value = pcall(vim.fn.inputsecret, "Mimori · private answer: ")
     if ok and value ~= "" then
       callback(value)
     end
-  else
-    vim.ui.input({ prompt = q.Text .. ": " }, function(value)
-      if value and vim.trim(value) ~= "" then
-        callback(value)
-      end
-    end)
+    return
   end
+
+  -- The default vim.ui.input saves the response in input history and ShaDa.
+  -- A disposable scratch buffer keeps the answer visible only while editing.
+  local buf = api.nvim_create_buf(false, true)
+  local bo = vim.bo[buf]
+  bo.bufhidden, bo.swapfile, bo.undofile, bo.modeline = "wipe", false, false, false
+  local win = api.nvim_open_win(buf, true, {
+    relative = "win",
+    anchor = "SW",
+    row = api.nvim_win_get_height(0),
+    col = 0,
+    width = math.max(1, api.nvim_win_get_width(0) - 2),
+    height = 1,
+    style = "minimal",
+    border = "single",
+    title = " " .. q.Text:match("^[^\n]*"):gsub("%c", " ") .. " ",
+    footer = " Enter to answer · Esc to cancel ",
+  })
+  vim.wo[win].wrap = false
+  local function close()
+    vim.cmd.stopinsert()
+    api.nvim_win_close(win, true)
+  end
+  local opts = { buffer = buf, nowait = true, silent = true }
+  vim.keymap.set({ "i", "n" }, "<Esc>", close, opts)
+  vim.keymap.set({ "i", "n" }, "<C-c>", close, opts)
+  vim.keymap.set({ "i", "n" }, "<CR>", function()
+    local value = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
+    close()
+    if vim.trim(value) ~= "" then
+      callback(value)
+    end
+  end, opts)
+  vim.cmd.startinsert()
 end
 
 local function ask(q, done)

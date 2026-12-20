@@ -5,9 +5,11 @@ split, send a message, switch tabs and come back to a pending approval or
 question. An independent daemon owns each harness. Komado can display the
 status of those threads, and is optional.
 
-This branch is a development build. Use a fresh state directory separate
-from Mimori on `main` and from earlier v2 experiments. Existing sessions
-started outside Mimori stay under the control of their original client.
+Upgrading from v1 replaces the collector commands (`mimori ingest`, `daemon`,
+`ensure` and `query`) with `mimori-goda`. Keep existing hooks on the previous
+revision until their clients have migrated. Use a separate private state
+directory for v2. The old SQLite history stays in place and is not imported.
+Sessions started outside Mimori remain with their original client.
 
 ## Try it
 
@@ -51,22 +53,31 @@ All Nix frontends use the same runtime. The `personal` and `business` package
 names are aliases for `default`. Choose a separate state directory for each
 account environment. The editor configuration needs no harness settings.
 
-| Harness | Local requirements for the picker | Sign-in for sending |
-| --- | --- | --- |
-| Codex | `codex` on PATH | Sign in with ChatGPT using `codex login`. |
-| Claude Code | `claude` on PATH | Use `claude auth login` and check `claude auth status`. |
-| Claude Code via Bedrock | `AWS_REGION` and `MIMORI_BEDROCK_MODEL` | Supply the intended AWS identity to the daemon. |
+| Harness | Local requirements for the picker |
+| --- | --- |
+| Codex | `codex` on PATH |
+| Claude Code | `claude` on PATH and a runtime built with the Claude SDK |
 
 The Nix runtime includes Node and the Claude SDK. A direct Go build without
 the SDK supports only Codex. The picker checks local prerequisites without
-launching a session. Each harness verifies its own login when asked to work.
+launching a session. Each CLI uses its own authentication, provider and model
+configuration, including the environment inherited from its daemon. Set up
+Bedrock in Claude Code, then choose Claude Code in Mimori. Use separate
+state directories for different accounts. A saved choice identifies the
+harness and does not lock it to an account.
+
 If a saved harness becomes unavailable, Mimori keeps the preference and
-draft. Pick another harness explicitly to change the destination.
+draft. Pick another harness explicitly to change the destination. Earlier v2
+threads using the separate personal Claude or Bedrock adapters still resume
+through those adapters. If either was your saved default, the next new draft
+asks you to choose a harness. Cancelling leaves the old preference intact.
 
 For the authentication and tool boundaries see the [Claude adapter](providers/claude/README.md).
 Codex runs its app server with workspace-write and on-request approvals.
-This adapter enables user input in default mode for that process. The
-Codex integration tests used CLI 0.177.3. Actual account eligibility,
+This adapter enables user input in default mode for that process. File
+approvals show the latest matching patch. Mimori declines missing, ambiguous,
+oversized or superseded patches. The Codex integration tests used CLI
+0.177.3. Actual account eligibility,
 organization policies and billing have not been verified.
 
 ## Working with threads
@@ -99,6 +110,8 @@ A running or archived thread rejects additional sends. An ambiguous send
 leaves the draft available for inspection. Check the thread before retrying.
 If a harness reports failure, reply to edit the last input while the daemon
 still has it. A failed launch without a native session opens a fresh draft.
+After a stop request, the daemon gives the harness up to ten seconds to
+acknowledge interruption before closing the connection.
 
 Set `split` to `below`, `above`, `left` or `right`. Change local keys with
 `keys = { submit = "<C-g>", stop = false }`. The other action names are
@@ -158,7 +171,9 @@ when the daemon exits. Set `history = true` to include text from turns sent
 by this editor in the index. This can include code, commands and tool output.
 Stored text is plaintext, shared with all clients using that directory.
 Turning the option off does not erase previously recorded turns. Question
-answers are sent directly to the provider. A provider may repeat sensitive
+answers are sent directly to the provider. Free-text answers use a temporary
+buffer and stay out of Neovim's input history. Press Enter to submit or
+Escape to leave the question pending. A provider may repeat sensitive
 information in its output or retain separate history. Archive hides a thread
 and leaves its history intact.
 

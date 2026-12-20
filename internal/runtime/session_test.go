@@ -13,7 +13,7 @@ import (
 
 func TestListBeforeSelection(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "state")
-	for _, provider := range []string{"codex", "claude", "bedrock"} {
+	for _, provider := range []string{"codex", "claude-code", "claude", "bedrock"} {
 		r, err := Call(Request{Op: "list", Dir: root, Provider: provider})
 		if err != nil || r.Error != "" || r.Threads == nil || len(r.Threads) != 0 {
 			t.Fatalf("%s before selection: %+v %v", provider, r, err)
@@ -42,6 +42,48 @@ func TestListBeforeSelection(t *testing.T) {
 	}
 	if _, err := Call(q); err == nil {
 		t.Fatal("corrupt index reported as empty")
+	}
+}
+
+func TestLocalClaudeSelection(t *testing.T) {
+	dir := t.TempDir()
+	cli := filepath.Join(dir, "claude")
+	marker := filepath.Join(dir, "invoked")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\n: > \"$HOME/invoked\"\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	oldNode, oldBridge := node, bridge
+	t.Cleanup(func() { node, bridge = oldNode, oldBridge })
+	node, bridge = "node", "bridge.js"
+	t.Setenv("PATH", dir)
+	t.Setenv("HOME", dir)
+	t.Setenv("AWS_REGION", "")
+	t.Setenv("MIMORI_BEDROCK_MODEL", "")
+	if _, err := Call(Request{Op: "probe", Provider: "claude-code"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_REGION", "us-east-1")
+	t.Setenv("MIMORI_BEDROCK_MODEL", "legacy-model")
+	r := &run{manager: &manager{provider: "claude-code"}}
+	env, binary, model, err := r.claudeEnvironment()
+	if err != nil || env != nil || binary != cli || model != "" {
+		t.Fatalf("expected the local CLI with inherited settings, got %q, %q, %v", binary, model, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("selection ran the CLI")
+	}
+	for _, provider := range []string{"claude", "bedrock"} {
+		if _, err := Call(Request{Op: "probe", Provider: provider}); err == nil {
+			t.Fatalf("legacy provider %s is selectable", provider)
+		}
+		m, err := load(dir, provider)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := m.handle(Request{Op: "send", Provider: provider, Prompt: "test", Cwd: dir})
+		if !strings.Contains(res.Error, "existing threads only") || len(m.threads) != 0 {
+			t.Fatalf("%s accepted a new thread: %+v", provider, res)
+		}
 	}
 }
 

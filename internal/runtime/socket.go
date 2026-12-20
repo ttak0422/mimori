@@ -33,19 +33,25 @@ func private(dir string, create bool) error {
 	return nil
 }
 
-func socket(dir, provider string, create bool) (string, error) {
-	if provider != "codex" && provider != "bedrock" && provider != "claude" {
-		return "", errors.New("unknown provider")
+func endpoint(dir, provider string, create bool) (stateDir, socketPath string, err error) {
+	if provider != "codex" && provider != "claude-code" && provider != "bedrock" && provider != "claude" {
+		return "", "", errors.New("unknown provider")
 	}
 	if err := private(dir, create); err != nil {
-		return "", err
+		return dir, "", err
+	}
+	// The lock and socket must agree even if editors spell the same state
+	// root differently (for example /var and /private/var on macOS).
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return dir, "", err
 	}
 	// Darwin limits the sockaddr path to 104 bytes.
-	root := fmt.Sprintf("/tmp/mimori-%d-%x", os.Getuid(), sha256.Sum256([]byte(dir)))
+	root := fmt.Sprintf("/tmp/mimori-%d-%x", os.Getuid(), sha256.Sum256([]byte(real)))
 	if err := private(root, create); err != nil {
-		return "", err
+		return real, "", err
 	}
-	return filepath.Join(root, "run.sock"), nil
+	return real, filepath.Join(root, "run.sock"), nil
 }
 
 func Call(q Request) (Response, error) {
@@ -56,17 +62,12 @@ func Call(q Request) (Response, error) {
 			if _, err := exec.LookPath("codex"); err != nil {
 				return result, errors.New("codex is not on PATH")
 			}
-		case "claude", "bedrock":
+		case "claude-code":
 			if node == "" || bridge == "" {
 				return result, errors.New("this build does not include the Claude SDK")
 			}
-			if q.Provider == "claude" {
-				if _, err := exec.LookPath("claude"); err != nil {
-					return result, errors.New("claude is not on PATH")
-				}
-			} else if os.Getenv("AWS_REGION") == "" || os.Getenv("MIMORI_BEDROCK_MODEL") == "" {
-				return result, errors.New("set AWS_REGION and MIMORI_BEDROCK_MODEL")
-			}
+			_, err := claudeCLI()
+			return result, err
 		default:
 			return result, errors.New("unknown provider")
 		}
@@ -75,10 +76,9 @@ func Call(q Request) (Response, error) {
 	if !filepath.IsAbs(q.Dir) {
 		return result, errors.New("missing state directory")
 	}
-	dir := filepath.Join(q.Dir, q.Provider)
 	// A list covers every supported adapter, including ones never used here.
 	// Read existing sessions without creating state or starting a daemon.
-	path, err := socket(dir, q.Provider, q.Op != "list")
+	dir, path, err := endpoint(filepath.Join(q.Dir, q.Provider), q.Provider, q.Op != "list")
 	if err != nil && !(q.Op == "list" && errors.Is(err, os.ErrNotExist)) {
 		return result, err
 	}
@@ -131,7 +131,7 @@ func Call(q Request) (Response, error) {
 }
 
 func Serve(dir, provider string) error {
-	path, err := socket(dir, provider, true)
+	dir, path, err := endpoint(dir, provider, true)
 	if err != nil {
 		return err
 	}

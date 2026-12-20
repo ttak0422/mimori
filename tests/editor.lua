@@ -11,7 +11,7 @@ vim.notify = function(msg)
   table.insert(notices, msg)
 end
 local choices, calls, fail = {}, {}, {}
-local installed = { codex = true, claude = true }
+local installed = { codex = true, ["claude-code"] = true }
 local project = root .. "/project"
 local other = root .. "/project-b"
 for _, dir in ipairs({ project, other }) do
@@ -27,7 +27,7 @@ local rows = {
     Status = "completed",
     Transcript = "private",
   },
-  claude = {
+  ["claude-code"] = {
     ID = "same",
     Native = "private-b",
     Cwd = other,
@@ -46,6 +46,7 @@ client.request = function(p, q, cb)
     return
   end
   if q.Op == "probe" then
+    assert(p.id == "codex" or p.id == "claude-code", "probed a legacy route")
     cb(installed[p.id] and {} or { Error = "not installed" })
     return
   end
@@ -79,6 +80,7 @@ vim.ui.select = function(items, opts, callback)
       index = i
     end
   end
+  assert(not available.claude and not available.bedrock, "offered a legacy route")
   assert(not selection or index, "unavailable harness")
   table.insert(choices, available)
   callback(items[index], index)
@@ -89,7 +91,7 @@ local off = status.subscribe(function(s)
   s.threads = {} -- caller mutation must not affect the cache
 end)
 local snap = status.snapshot()
-assert(#snap.threads == 2 and snap.threads[1].ref.profile == "claude")
+assert(#snap.threads == 2 and snap.threads[1].ref.profile == "claude-code")
 assert(not vim.inspect(snap):find("private", 1, true))
 for width = 1, 22 do
   for _, row in ipairs(status.rows(snap, { width = width, limit = 1 })) do
@@ -98,14 +100,14 @@ for width = 1, 22 do
 end
 off()
 local count = updates
-rows.claude.Status, rows.claude.Run, rows.claude.Approvals = "completed", "", 0
+rows["claude-code"].Status, rows["claude-code"].Run, rows["claude-code"].Approvals = "completed", "", 0
 mimori.refresh()
 assert(count == updates and notices[1]:find("Done"))
-fail.claude = true
+fail["claude-code"] = true
 mimori.refresh()
 snap = status.snapshot()
-assert(#snap.threads == 2 and snap.errors.claude == "gone" and snap.threads[1].stale)
-fail.claude = nil
+assert(#snap.threads == 2 and snap.errors["claude-code"] == "gone" and snap.threads[1].stale)
+fail["claude-code"] = nil
 mimori.refresh()
 assert(not next(status.snapshot().errors))
 local function lines()
@@ -124,7 +126,7 @@ end
 vim.cmd("MimoriNew unpublished")
 header_contains("Choose harness")
 assert(vim.fn.filereadable(root .. "/default-profile") == 0)
-assert(#choices == 1 and choices[1].codex and choices[1].claude and not choices[1].bedrock)
+assert(vim.deep_equal(choices, { { codex = "Codex", ["claude-code"] = "Claude Code" } }))
 selection = "codex"
 vim.cmd("MimoriProfile")
 header_contains("Codex")
@@ -133,12 +135,12 @@ key("<Esc>q")
 vim.cmd("MimoriNew")
 header_contains("Codex")
 assert(lines() == "unpublished")
-selection = "claude"
+selection = "claude-code"
 vim.cmd("MimoriProfile")
-header_contains("Claude")
+header_contains("Claude Code")
 local first_send = #calls + 1
 key("<Esc><CR>")
-assert(calls[first_send][1] == "claude" and calls[first_send][2].Op == "send")
+assert(calls[first_send][1] == "claude-code" and calls[first_send][2].Op == "send")
 assert(lines() == "unpublished" and vim.bo.modifiable)
 key("q")
 mimori.open({ profile = "codex", id = "same" })
@@ -150,8 +152,8 @@ vim.cmd("tabnew")
 local second_tab = api.nvim_get_current_tabpage()
 local file_win = api.nvim_get_current_win()
 vim.cmd.edit(other .. "/sample.txt")
-mimori.open({ profile = "claude", id = "same" })
-assert(lines():find("content claude", 1, true))
+mimori.open({ profile = "claude-code", id = "same" })
+assert(lines():find("content claude-code", 1, true))
 api.nvim_set_current_win(file_win)
 vim.cmd.edit(project .. "/sample.txt")
 vim.cmd("1,2MimoriSend review")
@@ -162,7 +164,7 @@ header_contains("仕事 B")
 assert(lines() == "sample.txt:2-3\nreview\n\nsecond\nthird", lines())
 key("<Esc>q")
 vim.cmd("MimoriNew newer")
-header_contains("Claude")
+header_contains("Claude Code")
 assert(#choices == 3)
 key("<Esc>")
 local draft_win = api.nvim_get_current_win()
@@ -181,19 +183,19 @@ key("<Esc><CR>")
 assert(calls[from + 1][1] == "codex" and calls[from + 1][2].ID == "same")
 assert(lines() == "draft" and vim.bo.modifiable)
 vim.cmd("tabnew")
-fail.claude = true
+fail["claude-code"] = true
 vim.cmd("MimoriNew unavailable")
 header_contains("Choose harness")
-assert(#choices == 3 and vim.fn.readfile(root .. "/default-profile")[1] == "claude:claude")
+assert(#choices == 3 and vim.fn.readfile(root .. "/default-profile")[1] == "claude-code:claude-code")
 assert(lines() == "unavailable")
 key("<Esc>q")
-fail.claude = nil
-rows.claude.Status, rows.claude.Draft, rows.claude.Native, rows.claude.Result =
+fail["claude-code"] = nil
+rows["claude-code"].Status, rows["claude-code"].Draft, rows["claude-code"].Native, rows["claude-code"].Result =
   "failed", "retry my input", "", "outcome"
-mimori.open({ profile = "claude", id = "same" })
+mimori.open({ profile = "claude-code", id = "same" })
 assert(lines():find("edit your draft", 1, true))
 vim.cmd("MimoriSend")
-header_contains("Claude")
+header_contains("Claude Code")
 assert(lines() == "retry my input")
 assert(not vim.inspect(status.snapshot()):find("retry my input", 1, true))
 -- With no state and no installed CLI, keep the text without a fallback.
@@ -205,21 +207,25 @@ selection = nil
 vim.cmd("MimoriNew needs-harness")
 header_contains("Choose harness")
 assert(lines() == "needs-harness" and #choices == 3 and vim.fn.filereadable(file) == 0)
--- A single non-CLI option must still be confirmed. Cancel leaves no default.
-installed.bedrock = true
+-- A single CLI still needs explicit confirmation. Cancel leaves no default.
+installed.codex = true
 vim.cmd("MimoriProfile")
-assert(choices[4].bedrock and not choices[4].codex and not choices[4].claude)
+assert(vim.deep_equal(choices[4], { codex = "Codex" }))
 assert(vim.fn.filereadable(file) == 0)
-selection = "bedrock"
+selection = "codex"
 vim.cmd("MimoriProfile")
-header_contains("Bedrock")
-assert(lines() == "needs-harness" and vim.fn.readfile(file)[1] == "bedrock:bedrock")
+header_contains("Codex")
+assert(lines() == "needs-harness" and vim.fn.readfile(file)[1] == "codex:codex")
+vim.cmd("tabnew")
+vim.cmd("MimoriNew reused")
+header_contains("Codex")
+assert(#choices == 5)
 -- Simulate a different editor changing the same environment's choice.
-installed.claude = true
-vim.fn.writefile({ "claude:claude" }, file)
+installed["claude-code"] = true
+vim.fn.writefile({ "claude-code:claude-code" }, file)
 vim.cmd("tabnew")
 vim.cmd("MimoriNew shared")
-header_contains("Claude")
+header_contains("Claude Code")
 assert(#choices == 5 and lines() == "shared")
 local sent = 0
 for _, call in ipairs(calls) do
@@ -228,5 +234,146 @@ for _, call in ipairs(calls) do
   end
 end
 assert(sent == 2, "retried an ambiguous send")
+
+-- A previous account choice cannot silently opt in to the CLI's current login.
+-- Existing replies stay on the original route, even with matching thread IDs.
+installed = { ["claude-code"] = true }
+for _, id in ipairs({ "claude", "bedrock" }) do
+  vim.cmd("tabnew")
+  local previous = id .. ":" .. id
+  vim.fn.writefile({ previous }, file)
+  selection = nil
+  local before = #choices
+  vim.cmd("MimoriNew keep")
+  header_contains("Choose harness")
+  assert(#choices == before + 1 and vim.deep_equal(choices[#choices], { ["claude-code"] = "Claude Code" }))
+  assert(vim.fn.readfile(file)[1] == previous and lines() == "keep")
+  selection = "claude-code"
+  vim.cmd("MimoriProfile")
+  header_contains("Claude Code")
+  assert(vim.fn.readfile(file)[1] == "claude-code:claude-code" and lines() == "keep")
+  key("<Esc>q")
+
+  local ref = { profile = id, id = "same" }
+  rows[id] = { ID = ref.id, Native = "legacy", Cwd = project, Title = id, Status = "completed", Run = "" }
+  mimori.refresh()
+  assert(status.find(ref))
+  mimori.open(ref)
+  vim.cmd("MimoriSend reply")
+  header_contains("(legacy)")
+  local next_call = #calls + 1
+  key("<Esc><CR>")
+  local call = calls[next_call]
+  assert(call[1] == id and call[2].Op == "send" and call[2].ID == ref.id)
+  assert(vim.fn.readfile(file)[1] == "claude-code:claude-code")
+  vim.cmd("bwipeout!")
+  -- Retrying a failed launch creates a new thread. Require an explicit choice.
+  rows[id].Native, rows[id].Status, rows[id].Draft, rows[id].Result = "", "failed", "retry", "outcome"
+  mimori.open(ref)
+  vim.cmd("MimoriSend")
+  header_contains("Choose harness")
+  assert(lines() == "retry")
+  key("<Esc>q")
+end
+local profiles = require("mimori.profiles")
+for _, entries in ipairs({ { "future:future" }, { "claude:bedrock" }, { "codex:codex", "unexpected" } }) do
+  vim.fn.writefile(entries, file)
+  local profile, err = profiles.preferred()
+  assert(not profile and err and vim.deep_equal(vim.fn.readfile(file), entries))
+end
+vim.fn.writefile({ "claude-code:claude-code" }, file)
+
+-- :bdelete leaves a valid but unloaded handle. Opening it as a normal buffer
+-- would enable swap and modelines and drop the buffer-local mappings.
+local function scratch(ft, action)
+  assert(vim.bo.filetype == ft and vim.bo.buftype == "nofile", vim.bo.filetype)
+  assert(not vim.bo.swapfile and not vim.bo.undofile and not vim.bo.modeline)
+  assert(vim.fn.maparg(action, "n", false, true).buffer == 1, action)
+end
+vim.cmd("tabnew")
+local ref = { profile = "bedrock", id = "test" }
+rows.bedrock = { ID = ref.id, Native = "native", Cwd = project, Title = "Test", Status = "completed" }
+vim.cmd("Mimori")
+vim.cmd("bdelete!")
+vim.cmd("Mimori")
+scratch("mimori-list", "<CR>")
+mimori.open(ref)
+vim.cmd("bdelete!")
+mimori.open(ref)
+scratch("mimori", "y")
+assert(lines():find("content bedrock", 1, true))
+vim.cmd("MimoriSend discarded")
+vim.cmd("bdelete!")
+vim.cmd("MimoriSend first")
+scratch("mimori-input", "<CR>")
+assert(lines() == "first")
+
+-- Wipe a sending draft and create a replacement before the response arrives.
+local request, acknowledge = client.request
+client.request = function(p, q, cb)
+  if q.Op == "send" then
+    acknowledge = cb
+    return
+  end
+  request(p, q, cb)
+end
+key("<Esc><CR>")
+assert(acknowledge and not vim.bo.modifiable)
+vim.cmd("bwipeout!")
+vim.cmd("MimoriSend replacement")
+local replacement = api.nvim_get_current_buf()
+client.request = request
+acknowledge({ ID = ref.id, Threads = { rows.bedrock } })
+key("<Esc>q")
+vim.cmd("MimoriSend")
+assert(api.nvim_get_current_buf() == replacement and lines() == "replacement" and vim.bo.modifiable)
+
+-- Both ordinary free text and Other should stay out of Neovim's persisted
+-- input history. Keep an unrelated entry to catch global history clearing.
+local question = require("mimori.questions")
+local prompt = { Questions = { { ID = "q", Text = "Which option?" } } }
+local answers
+local function ask()
+  vim.cmd.stopinsert()
+  question.answer(prompt, function(reply)
+    answers = reply
+  end)
+  local buf = api.nvim_get_current_buf()
+  assert(buf ~= replacement and vim.bo.buftype == "nofile" and vim.bo.bufhidden == "wipe")
+  assert(not vim.bo.swapfile and not vim.bo.undofile and not vim.bo.modeline)
+  return buf
+end
+vim.fn.histadd("input", "unrelated")
+local history = vim.fn.histnr("input")
+local answer_buf = ask()
+key("icancelled-marker<Esc>")
+assert(not answers and not api.nvim_buf_is_valid(answer_buf) and api.nvim_get_current_buf() == replacement)
+answer_buf = ask()
+key("ianswer-marker<CR>")
+assert(answers.q[1] == "answer-marker" and not api.nvim_buf_is_valid(answer_buf))
+answers = nil
+prompt.Questions[1].Options, prompt.Questions[1].AllowOther = { "Red" }, true
+vim.ui.select = function(items, _, choose)
+  assert(items[2] == "Other…")
+  choose(items[2], 2)
+end
+answer_buf = ask()
+key("iother-marker<CR>")
+assert(answers.q[1] == "other-marker" and not api.nvim_buf_is_valid(answer_buf))
+answers = nil
+prompt.Questions[1].Secret = true
+vim.fn.feedkeys(vim.keycode("secret-marker<CR>"), "nt")
+question.answer(prompt, function(reply)
+  answers = reply
+end)
+assert(answers.q[1] == "secret-marker" and api.nvim_get_current_buf() == replacement)
+assert(vim.fn.histnr("input") == history and vim.fn.histget("input", -1) == "unrelated")
+local shada = root .. "/test.shada"
+vim.cmd("wshada! " .. vim.fn.fnameescape(shada))
+local saved = table.concat(vim.fn.readfile(shada, "b"), "\n")
+assert(saved:find("unrelated", 1, true))
+for _, marker in ipairs({ "cancelled-marker", "answer-marker", "other-marker", "secret-marker" }) do
+  assert(not saved:find(marker, 1, true))
+end
 vim.fn.delete(root, "rf")
-print("Profiles, cross-tab drafts, retained state, unsubscribe and ambiguous send passed")
+print("Profiles, draft ownership, buffer recovery, status, ambiguous send and private answers passed")

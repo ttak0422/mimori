@@ -14,7 +14,8 @@ local function clean(text)
   return ((text or ""):gsub("[%c]", " "))
 end
 local function valid(buf)
-  return buf and api.nvim_buf_is_valid(buf)
+  -- :bdelete leaves an unloaded handle without the scratch settings or maps.
+  return buf and api.nvim_buf_is_loaded(buf)
 end
 local function visible(buf)
   return valid(buf) and #fn.win_findbuf(buf) > 0
@@ -542,6 +543,10 @@ local function submit(d)
     d.ref or { profile = d.profile.id },
     { Op = "send", Cwd = d.cwd, Prompt = text, History = opts.history },
     function(result, err)
+      -- This draft may have been wiped and replaced while the RPC was in flight.
+      if drafts[d.key] ~= d then
+        return
+      end
       d.busy = false
       if err or not result.ID or result.ID == "" then
         if valid(d.buf) then
@@ -624,6 +629,9 @@ function M.reply(text, target)
       text = data.Draft
     end
     if not data.resumable then
+      if profile.legacy then
+        profile = nil
+      end
       compose(nil, profile, text, t.cwd, api.nvim_get_current_tabpage(), nil, "retry/" .. status.key(ref))
       return
     end

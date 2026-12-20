@@ -1,12 +1,13 @@
--- These are the adapters Mimori knows how to display, including old threads
--- whose harness is no longer installed. Only a local probe can offer one.
+-- Retain the original routes for existing conversations. New conversations
+-- choose a local CLI, which owns its own authentication and account selection.
 local M = {}
 local client = require("mimori.client")
 local uv = vim.uv
 local adapters = {
-  { "codex", "Codex · ChatGPT" },
-  { "claude", "Claude Code · Personal" },
-  { "bedrock", "Claude Code · Bedrock" },
+  { id = "codex", label = "Codex" },
+  { id = "claude-code", label = "Claude Code" },
+  { id = "claude", label = "Claude Code · Personal (legacy)", legacy = true },
+  { id = "bedrock", label = "Claude Code · Bedrock (legacy)", legacy = true },
 }
 
 function M.setup(state_dir)
@@ -14,10 +15,9 @@ function M.setup(state_dir)
   assert(M.root:sub(1, 1) == "/", "Mimori needs an absolute state_dir")
   M.all, M.by_id = {}, {}
   for _, adapter in ipairs(adapters) do
-    local id, label = unpack(adapter)
-    local profile = { id = id, provider = id, label = label, dir = M.root }
+    local profile = vim.tbl_extend("force", adapter, { provider = adapter.id, dir = M.root })
     table.insert(M.all, profile)
-    M.by_id[id] = profile
+    M.by_id[profile.id] = profile
   end
 end
 
@@ -35,14 +35,19 @@ function M.preferred()
   if not st or st.type ~= "file" or st.size > 1024 then
     return nil, err or "invalid profile preference"
   end
-  local ok, lines = pcall(vim.fn.readfile, f, "", 1)
+  local ok, lines = pcall(vim.fn.readfile, f, "", 2)
   if not ok then
     return nil, lines
   end
   local id, provider = (lines[1] or ""):match("^([%w_-]+):([%w_-]+)$")
   local p = M.by_id[id]
-  if not p or p.provider ~= provider then
+  if #lines ~= 1 or not p or p.provider ~= provider then
     return nil, "Saved profile unavailable. Use :MimoriProfile to choose another."
+  end
+  -- A previous account-specific choice cannot authorize the CLI's current
+  -- account. Leave it on disk until the user explicitly chooses a harness.
+  if p.legacy then
+    return
   end
   return p
 end
@@ -87,6 +92,9 @@ function M.choose(force, done)
   local available, issues = {}, {}
   local function next_profile(i)
     local p = M.all[i]
+    if p and p.legacy then
+      return next_profile(i + 1)
+    end
     if p then
       client.request(p, { Op = "probe" }, function(r)
         if (r.Error or "") == "" then

@@ -198,6 +198,9 @@ func (m *manager) handle(q Request) (out Response) {
 			return Response{Error: "expected a prompt of 1–65536 bytes"}
 		}
 		if s == nil {
+			if q.Provider != "codex" && q.Provider != "claude-code" {
+				return Response{Error: "this connection is for existing threads only; choose a harness for a new thread"}
+			}
 			title := []rune(strings.Join(strings.Fields(q.Prompt), " "))
 			s = &session{Summary: Summary{ID: uid(), Cwd: q.Cwd, Title: string(title[:min(len(title), 72)])}}
 		} else if s.active != nil || s.Archived {

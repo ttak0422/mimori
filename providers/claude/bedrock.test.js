@@ -111,6 +111,16 @@ function stream(res, home, question) {
 import { start } from "./bedrock.js";
 import test from "node:test";
 
+function spawnBridge(t, cwd, env) {
+  const child = spawn(
+    process.execPath,
+    [fileURLToPath(new URL("./bridge.js", import.meta.url))],
+    { cwd, env, stdio: ["pipe", "pipe", "inherit"] },
+  );
+  t.after(() => child.kill());
+  return child;
+}
+
 test("Bedrock SDK with a local event stream", async (t) => {
   const home = fs.mkdtempSync(os.tmpdir() + "/mimori-claude-");
   let reject = false,
@@ -165,6 +175,7 @@ test("Bedrock SDK with a local event stream", async (t) => {
     fs.rmSync(home, { recursive: true, force: true });
   });
   const options = {
+    provider: "bedrock",
     cwd: home,
     env,
     model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -230,16 +241,7 @@ test("Bedrock SDK with a local event stream", async (t) => {
     ],
   };
   turn = 0;
-  const child = spawn(
-    process.execPath,
-    [fileURLToPath(new URL("./bridge.js", import.meta.url))],
-    {
-      cwd: home,
-      env,
-      stdio: ["pipe", "pipe", "inherit"],
-    },
-  );
-  t.after(() => child.kill());
+  const child = spawnBridge(t, home, env);
   const write = (data) => child.stdin.write(JSON.stringify(data) + "\n");
   write({ provider: "bedrock", model: options.model, prompt: options.prompt });
   const events = [];
@@ -298,8 +300,8 @@ test("Bedrock SDK with a local event stream", async (t) => {
   assert.match(denied.message.result, /AWS authentication failed/);
 });
 
-test("personal queries use the installed Claude CLI without provider credentials", async (t) => {
-  const home = fs.mkdtempSync(os.tmpdir() + "/mimori-personal-");
+function cliFixture(t, beforeResult = []) {
+  const home = fs.mkdtempSync(os.tmpdir() + "/mimori-cli-");
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const cli = home + "/claude";
   // A minimal stdio fixture records the selected executable and arguments.
@@ -309,6 +311,12 @@ test("personal queries use the installed Claude CLI without provider credentials
 const { createInterface } = require('node:readline');
 require('node:fs').writeFileSync('launch.json', JSON.stringify({
   args: process.argv.slice(2), keys: Object.keys(process.env),
+  bedrock: process.env.CLAUDE_CODE_USE_BEDROCK,
+  config: process.env.CLAUDE_CONFIG_DIR,
+  model: process.env.ANTHROPIC_MODEL,
+  profile: process.env.AWS_PROFILE,
+  region: process.env.AWS_REGION,
+  receivedSession: process.env.AWS_SESSION_TOKEN === "fixture-session-token",
 }));
 const emit = data => console.log(JSON.stringify(data));
 createInterface({ input: process.stdin }).on('line', line => {
@@ -317,6 +325,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     emit({type:'control_response',response:{subtype:'success',request_id:msg.request_id,
       response:{commands:[],agents:[],models:[],account:{}}}});
   } else if (msg.type === 'user') {
+    for (const message of ${JSON.stringify(beforeResult)}) emit(message);
     emit({type:'result',subtype:'success',session_id:'fixture',result:'OK',is_error:false});
   }
 });
@@ -324,6 +333,89 @@ createInterface({ input: process.stdin }).on('line', line => {
     { mode: 0o700 },
   );
   const env = { HOME: home, PATH: process.env.PATH };
+  return { home, cli, env };
+}
+
+async function runCLI(t, { home, cli, env }, options) {
+  const child = spawnBridge(t, home, env);
+  child.stdin.write(JSON.stringify({ cli, prompt: "test", ...options }) + "\n");
+  const events = [];
+  for await (const line of createInterface({ input: child.stdout })) {
+    const event = JSON.parse(line);
+    events.push(event);
+    if (event.kind === "end") {
+      child.stdin.end();
+      break;
+    }
+  }
+  assert.equal(events.at(-1)?.status, "completed");
+  assert.equal(events.at(-1).id, "fixture");
+  const output = events.filter((e) => e.kind === "text").map((e) => e.text);
+  assert.equal(output.join("").trimEnd(), "OK");
+  return events;
+}
+
+test("the bridge delivers the final Claude answer once", async (t) => {
+  const assistant = (text) => ({
+    type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text }] },
+  });
+  for (const [name, messages] of [
+    ["result only", []],
+    ["empty assistant then result", [assistant("")]],
+    ["complete assistant then result", [assistant("OK")]],
+  ]) {
+    await t.test(name, async (t) => {
+      await runCLI(t, cliFixture(t, messages), { provider: "claude" });
+    });
+  }
+});
+
+test("Claude Code delegates settings, credentials and model to the installed CLI", async (t) => {
+  const fixture = cliFixture(t);
+  const { home, env } = fixture;
+  const launch = () =>
+    JSON.parse(fs.readFileSync(home + "/launch.json", "utf8"));
+  env.CLAUDE_CONFIG_DIR = home + "/custom-config";
+  fs.mkdirSync(env.CLAUDE_CONFIG_DIR);
+  await runCLI(t, fixture, { provider: "claude-code" });
+  const first = launch();
+  assert.equal(first.config, env.CLAUDE_CONFIG_DIR);
+  assert.equal(first.model, undefined);
+  assert.equal(first.bedrock, undefined);
+  assert.ok(first.args.includes("--setting-sources=user"));
+  assert.ok(first.args.includes("--strict-mcp-config"));
+  assert.ok(first.args.includes("--permission-mode=default"));
+  assert.ok(first.args.includes("--permission-prompt-tool=stdio"));
+  assert.ok(!first.args.some((arg) => /^--(model|resume)(=|$)/.test(arg)));
+
+  Object.assign(env, {
+    CLAUDE_CODE_USE_BEDROCK: "1",
+    AWS_PROFILE: "example",
+    AWS_REGION: "us-east-1",
+    AWS_SESSION_TOKEN: "fixture-session-token",
+    ANTHROPIC_MODEL: "configured-by-cli",
+  });
+  const events = await runCLI(t, fixture, {
+    provider: "claude-code",
+    resume: "fixture",
+    model: "ignored",
+  });
+  const second = launch();
+  assert.equal(second.bedrock, "1");
+  assert.equal(second.profile, env.AWS_PROFILE);
+  assert.equal(second.region, env.AWS_REGION);
+  assert.equal(second.model, env.ANTHROPIC_MODEL);
+  assert.ok(second.receivedSession);
+  assert.ok(!second.args.some((arg) => /^--model(=|$)/.test(arg)));
+  assert.ok(second.args.includes("--resume=fixture"));
+  assert.ok(
+    !JSON.stringify([events, second.args]).includes(env.AWS_SESSION_TOKEN),
+  );
+});
+
+test("personal queries use the installed Claude CLI without provider credentials", async (t) => {
+  const { home, cli, env } = cliFixture(t);
   const opts = {
     provider: "claude",
     cli,

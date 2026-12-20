@@ -10,11 +10,23 @@ import (
 	"time"
 )
 
-// Personal use runs the user's installed Claude CLI with its own stored
-// sign-in. No tokens, third-party provider selectors or API keys are forwarded.
-// Check the same executable and environment that the SDK will use.
+func claudeCLI() (string, error) {
+	binary, err := exec.LookPath("claude")
+	if err != nil || !filepath.IsAbs(binary) {
+		return "", errors.New("claude is not on PATH")
+	}
+	return binary, nil
+}
+
+// New threads use the local Claude Code installation. The two older
+// providers keep their original account boundaries for resume only.
 func (r *run) claudeEnvironment() (environment []string, binary, model string, err error) {
 	switch r.provider {
+	case "claude-code":
+		binary, err = claudeCLI()
+		// A nil Cmd.Env inherits the daemon's environment. Claude Code owns
+		// account, backend and model selection. Do not serialize credentials.
+		return nil, binary, "", err
 	case "bedrock":
 		model = os.Getenv("MIMORI_BEDROCK_MODEL")
 		if model == "" || os.Getenv("AWS_REGION") == "" {
@@ -27,9 +39,9 @@ func (r *run) claudeEnvironment() (environment []string, binary, model string, e
 		environment = append(environment, "CLAUDE_CONFIG_DIR="+filepath.Join(filepath.Dir(r.file), "claude"))
 		return environment, "", model, nil
 	case "claude":
-		binary, err = exec.LookPath("claude")
-		if err != nil || !filepath.IsAbs(binary) {
-			return nil, "", "", errors.New("install Claude Code and sign in with claude auth login first")
+		binary, err = claudeCLI()
+		if err != nil {
+			return nil, "", "", err
 		}
 		environment = env("PATH", "HOME", "CLAUDE_CONFIG_DIR")
 		if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" && !filepath.IsAbs(dir) {

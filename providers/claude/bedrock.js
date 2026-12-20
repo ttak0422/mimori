@@ -22,7 +22,7 @@ const allowed = new Set([
   "ANTHROPIC_BEDROCK_BASE_URL",
 ]);
 
-function environment(provider, env) {
+function legacyEnvironment(provider, env) {
   if (provider === "claude") {
     for (const key of Object.keys(env)) {
       if (!["PATH", "HOME", "CLAUDE_CONFIG_DIR"].includes(key))
@@ -68,7 +68,7 @@ export function start({
   tools,
   decide,
   ask,
-  provider = "bedrock",
+  provider,
   cli,
 }) {
   if (
@@ -79,7 +79,9 @@ export function start({
     !prompt?.trim() ||
     !Array.isArray(tools)
   ) {
-    throw new Error("Explicit cwd, model, prompt and tool list required");
+    throw new Error(
+      "Explicit cwd, CLI or Bedrock model, prompt and tool list required",
+    );
   }
   let closed = false;
   let stopping = false;
@@ -87,14 +89,17 @@ export function start({
     prompt,
     options: {
       cwd,
-      env: environment(provider, env),
+      // Leaving env unset lets the installed CLI inherit the bridge's launch
+      // environment. Credentials never need to travel in a request frame.
+      ...(provider === "claude-code"
+        ? { settingSources: ["user"] }
+        : { settingSources: [], env: legacyEnvironment(provider, env) }),
       ...(provider === "bedrock"
         ? { model }
         : { pathToClaudeCodeExecutable: cli }),
       includePartialMessages: true,
       resume,
       tools,
-      settingSources: [],
       strictMcpConfig: true,
       permissionMode: "default",
       canUseTool: async (name, input, context) => {

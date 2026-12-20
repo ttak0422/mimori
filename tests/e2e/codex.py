@@ -1,11 +1,14 @@
 """Deterministic Codex app-server fixture. It never runs the requested command."""
 import json
+import os
 from pathlib import Path
 import sys
 
 assert sys.argv[1:4] == ["app-server", "--listen", "stdio://"]
+assert os.environ["FIXTURE_PROVIDER_KEY"] == "test-only"
 home = Path.home()
 assert Path.cwd() == home / "project"
+assert Path(os.environ["PWD"]) == Path.cwd()
 
 
 def send(**frame):
@@ -36,10 +39,10 @@ for line in sys.stdin:
     ticket = frame["id"]
     if method == "initialize":
         send(id=ticket, result={})
-    elif method == "account/read":
-        send(id=ticket, result={"account": {"type": "chatgpt"}})
     elif method in ("thread/start", "thread/resume"):
         record(method)
+        assert "model" not in params and "modelProvider" not in params
+        assert params["sandbox"] == "workspace-write" and params["approvalPolicy"] == "on-request"
         resumed = method == "thread/resume"
         assert params.get("threadId") == ("native" if resumed else None)
         assert Path(params["cwd"]) == Path.cwd()
@@ -52,9 +55,26 @@ for line in sys.stdin:
             delta("resume-ok")
         else:
             delta("stream-begin")
-            send(id=7, method="item/commandExecution/requestApproval",
-                 params=dict(threadId="native", turnId="turn", itemId="cmd",
-                             command="echo fixture-approval"))
+            # No change for this turn. Neither a different item nor the
+            # same item in an earlier turn can authorize it.
+            change = dict(path="example.lua", kind={"type": "add"}, diff="+obsolete")
+            item = dict(id="file", type="fileChange", status="inProgress", changes=[change])
+            approval = dict(threadId="native", turnId="turn", itemId="file", startedAtMs=2)
+            send(method="item/started", params=dict(threadId="native", turnId="old", startedAtMs=1, item=item))
+            send(method="item/started", params=dict(threadId="native", turnId="turn", startedAtMs=1,
+                                                   item=dict(item, id="other")))
+            send(id=5, method="item/fileChange/requestApproval", params=approval)
+    elif ticket == 5:
+        assert frame["result"] == {"decision": "decline"}
+        send(method="item/started", params=dict(threadId="native", turnId="turn", startedAtMs=1, item=item))
+        send(id=6, method="item/fileChange/requestApproval", params=approval)
+        # A new snapshot must invalidate the outstanding approval.
+        change["diff"] = "+fixture-approval"
+        send(method="item/fileChange/patchUpdated",
+             params=dict(threadId="native", turnId="turn", itemId="file", changes=[change]))
+    elif ticket == 6:
+        assert frame["result"] == {"decision": "decline"}
+        send(id=7, method="item/fileChange/requestApproval", params=approval)
     elif method == "turn/interrupt":
         assert params == dict(threadId="native", turnId="turn")
         record(method)
