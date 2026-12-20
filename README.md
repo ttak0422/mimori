@@ -2,8 +2,8 @@
 
 Mimori runs coding sessions from Neovim and Nagi. Open a thread in an editing
 split, send a message, switch tabs and come back to a pending approval or
-question. An independent daemon owns each harness. Komado can display the
-status of those threads, and is optional.
+question. A detached daemon keeps work running when the editor closes.
+Komado can optionally display thread status.
 
 Upgrading from v1 replaces the collector commands (`mimori ingest`, `daemon`,
 `ensure` and `query`) with `mimori-goda`. Keep existing hooks on the previous
@@ -47,38 +47,29 @@ for each new draft. Use `:MimoriProfile` or press `H` in a new draft to
 change it. Existing conversations always use their original harness.
 Opening the thread list or sidebar never chooses a harness.
 
-### Local availability
+### Harnesses
 
-All Nix frontends use the same runtime. The `personal` and `business` package
-names are aliases for `default`. Choose a separate state directory for each
-account environment. The editor configuration needs no harness settings.
+Install the CLI you want to use and configure its account, provider and
+model there. The picker checks local availability without starting a session.
+Mimori remembers the harness choice. Each CLI reads its own settings and
+inherits the environment of the daemon that starts it.
 
-| Harness | Local requirements for the picker |
-| --- | --- |
-| Codex | `codex` on PATH |
-| Claude Code | `claude` on PATH and a runtime built with the Claude SDK |
+| Harness | Required on `PATH` | Starts on each send | How replies resume |
+| --- | --- | --- | --- |
+| Codex | `codex` | Codex app server | Codex thread ID via `thread/resume` |
+| Claude Code | `claude` | Node bridge and Claude Code CLI via the Agent SDK | Claude Code session ID via `resume` |
 
-The Nix runtime includes Node and the Claude SDK. A direct Go build without
-the SDK supports only Codex. The picker checks local prerequisites without
-launching a session. Each CLI uses its own authentication, provider and model
-configuration, including the environment inherited from its daemon. Set up
-Bedrock in Claude Code, then choose Claude Code in Mimori. Use separate
-state directories for different accounts. A saved choice identifies the
-harness and does not lock it to an account.
+The daemon stays available between turns. Each send starts fresh harness
+processes, even when replying to an existing thread. Tool calls, approvals
+and answers to questions use the processes already running for that turn.
 
-If a saved harness becomes unavailable, Mimori keeps the preference and
-draft. Pick another harness explicitly to change the destination. Earlier v2
-threads using the separate personal Claude or Bedrock adapters still resume
-through those adapters. If either was your saved default, the next new draft
-asks you to choose a harness. Cancelling leaves the old preference intact.
+The Nix runtime supports both harnesses. The `personal` and `business`
+packages are aliases for `default`. A plain Go build supports Codex only.
+Use a separate state directory for each account environment.
 
-For the authentication and tool boundaries see the [Claude adapter](providers/claude/README.md).
-Codex runs its app server with workspace-write and on-request approvals.
-This adapter enables user input in default mode for that process. File
-approvals show the latest matching patch. Mimori declines missing, ambiguous,
-oversized or superseded patches. The Codex integration tests used CLI
-0.177.3. Actual account eligibility,
-organization policies and billing have not been verified.
+If the saved harness becomes unavailable, Mimori keeps your draft and
+preference until you choose another harness. See the [adapter guide](providers/README.md)
+for configuration, permissions and compatibility with earlier v2 threads.
 
 ## Working with threads
 
@@ -182,6 +173,6 @@ and leaves its history intact.
 Run `nix flake check` on a supported host. The editor tests use a temporary
 home, the packaged Goda host and a simulated Codex server across three editor
 processes. They cover approvals, questions, reconnection, pinning, archiving,
-history, resume and interruption. Run `go test -race ./...` for the daemon
-and `npm ci --ignore-scripts && npm test` in `providers/claude` for SDK fixtures.
-The tests do not require a paid model request.
+history, resume and interruption. Run `go test -race ./...` for the daemon.
+The [Codex and Claude Code tests](providers/README.md#verification) use
+local fixtures and require no paid model requests.
