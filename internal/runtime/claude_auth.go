@@ -18,7 +18,7 @@ func (r *run) claudeEnvironment() (environment []string, binary, model string, e
 	case "bedrock":
 		model = os.Getenv("MIMORI_BEDROCK_MODEL")
 		if model == "" || os.Getenv("AWS_REGION") == "" {
-			return nil, "", "", errors.New("business runtime needs MIMORI_BEDROCK_MODEL and AWS_REGION")
+			return nil, "", "", errors.New("Bedrock needs MIMORI_BEDROCK_MODEL and AWS_REGION")
 		}
 		environment = env("PATH", "HOME", "AWS_REGION", "AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE",
 			"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",

@@ -28,7 +28,6 @@ function M.setup(config)
   local opts = vim.tbl_extend("force", {
     binary = "mimori-goda",
     state_dir = vim.env.MIMORI_STATE_DIR or (vim.fn.stdpath("state") .. "/mimori-v2"),
-    profiles = { { provider = "codex" } },
     split = "below",
     interval = 600,
     notify = true,
@@ -42,11 +41,11 @@ function M.setup(config)
   if configured then
     assert(
       vim.deep_equal(configured, opts),
-      "Mimori configuration changed. Restart the editor to change profiles or state directories."
+      "Mimori configuration changed. Restart the editor to change setup options."
     )
     return
   end
-  profiles.setup(opts)
+  profiles.setup(opts.state_dir)
   client.setup(opts)
   status.setup(opts, ui.detail)
   ui.setup(opts)

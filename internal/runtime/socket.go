@@ -14,12 +14,14 @@ import (
 	"time"
 )
 
-func private(dir string) error {
+func private(dir string, create bool) error {
 	if !filepath.IsAbs(dir) {
 		return errors.New("absolute state path required")
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+	if create {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
 	}
 	st, err := os.Lstat(dir)
 	if err != nil {
@@ -31,16 +33,16 @@ func private(dir string) error {
 	return nil
 }
 
-func socket(dir, provider string) (string, error) {
+func socket(dir, provider string, create bool) (string, error) {
 	if provider != "codex" && provider != "bedrock" && provider != "claude" {
 		return "", errors.New("unknown provider")
 	}
-	if err := private(dir); err != nil {
+	if err := private(dir, create); err != nil {
 		return "", err
 	}
 	// Darwin limits the sockaddr path to 104 bytes.
 	root := fmt.Sprintf("/tmp/mimori-%d-%x", os.Getuid(), sha256.Sum256([]byte(dir)))
-	if err := private(root); err != nil {
+	if err := private(root, create); err != nil {
 		return "", err
 	}
 	return filepath.Join(root, "run.sock"), nil
@@ -74,12 +76,17 @@ func Call(q Request) (Response, error) {
 		return result, errors.New("missing state directory")
 	}
 	dir := filepath.Join(q.Dir, q.Provider)
-	path, err := socket(dir, q.Provider)
-	if err != nil {
+	// A list covers every supported adapter, including ones never used here.
+	// Read existing sessions without creating state or starting a daemon.
+	path, err := socket(dir, q.Provider, q.Op != "list")
+	if err != nil && !(q.Op == "list" && errors.Is(err, os.ErrNotExist)) {
 		return result, err
 	}
 	dial := func() (net.Conn, error) { return net.DialTimeout("unix", path, 300*time.Millisecond) }
-	conn, err := dial()
+	var conn net.Conn
+	if err == nil {
+		conn, err = dial()
+	}
 	if err != nil {
 		if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist) {
 			return result, err
@@ -124,7 +131,7 @@ func Call(q Request) (Response, error) {
 }
 
 func Serve(dir, provider string) error {
-	path, err := socket(dir, provider)
+	path, err := socket(dir, provider, true)
 	if err != nil {
 		return err
 	}

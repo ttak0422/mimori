@@ -1,29 +1,24 @@
--- Profiles contain labels and routing, never credentials. Preferences are
--- re-read on every new draft so different editors share the last choice.
+-- These are the adapters Mimori knows how to display, including old threads
+-- whose harness is no longer installed. Only a local probe can offer one.
 local M = {}
 local client = require("mimori.client")
 local uv = vim.uv
-local names =
-  { codex = "Codex · ChatGPT", claude = "Claude Code · Personal", bedrock = "Claude Code · Bedrock" }
+local adapters = {
+  { "codex", "Codex · ChatGPT" },
+  { "claude", "Claude Code · Personal" },
+  { "bedrock", "Claude Code · Bedrock" },
+}
 
-function M.setup(opts)
-  M.root = vim.fs.normalize(opts.state_dir)
+function M.setup(state_dir)
+  M.root = vim.fs.normalize(state_dir)
   assert(M.root:sub(1, 1) == "/", "Mimori needs an absolute state_dir")
   M.all, M.by_id = {}, {}
-  for _, v in ipairs(opts.profiles) do
-    local provider = assert(v.provider, "missing provider")
-    local id = v.id or provider
-    assert(names[provider] and id:match("^[%w_-]+$") and not M.by_id[id], "invalid/duplicate mimori profile")
-    local profile = {
-      id = id,
-      provider = provider,
-      label = v.label or names[provider],
-      dir = id == provider and M.root or vim.fs.joinpath(M.root, "profiles", id),
-    }
+  for _, adapter in ipairs(adapters) do
+    local id, label = unpack(adapter)
+    local profile = { id = id, provider = id, label = label, dir = M.root }
     table.insert(M.all, profile)
     M.by_id[id] = profile
   end
-  assert(#M.all > 0, "mimori needs a profile")
 end
 
 local function preference()
@@ -31,6 +26,7 @@ local function preference()
 end
 
 function M.preferred()
+  -- Another editor in this environment may have changed the selection.
   local f = preference()
   local st, err, code = uv.fs_lstat(f)
   if not st and code == "ENOENT" then

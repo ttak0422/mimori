@@ -61,6 +61,7 @@ def check(home, args):
     def editor(step, expected):
         env = dict(HOME=home, PATH=codex.parent, NVIM_APPNAME=f"nvim-{step}",
                    MIMORI_TEST_HOST=args.host.resolve(), MIMORI_TEST_STEP=step,
+                   MIMORI_TEST_CLAUDE="1" if args.with_claude else "0",
                    MIMORI_TEST_GODA=args.goda.resolve(), MIMORI_TEST_PLUGIN=args.plugin.resolve())
         subprocess.run([nvim, "--headless", "-u", "NONE", "-i", "NONE", "-n",
                         "-l", here / "editor.lua"], env=env, cwd=home / "project",
@@ -72,9 +73,17 @@ def check(home, args):
     answered = started + ["accept", "blue"]
     try:
         editor("start", started)
+        if args.with_claude:
+            # Make a second CLI discoverable after the initial choice. Neither
+            # changing that choice nor opening a draft should invoke this CLI.
+            claude = home / "bin/claude"
+            claude.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
+                              "(Path.home() / 'claude-invoked').touch()\nraise SystemExit(1)\n")
+            claude.chmod(0o700)
         editor("approve", answered)
         stop_daemon(home)
         editor("resume", answered + ["thread/resume", "again", "turn/interrupt"])
+        assert not (home / "claude-invoked").exists()
     finally:
         stop_daemon(home)
 
@@ -84,6 +93,7 @@ if __name__ == "__main__":
     parser.add_argument("host", type=Path, help="mimori-goda executable")
     parser.add_argument("goda", type=Path, help="goda.vim runtime path")
     parser.add_argument("plugin", type=Path, nargs="?", default=here.parents[1])
+    parser.add_argument("--with-claude", action="store_true", help="exercise a host built with the Claude SDK")
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp).resolve(), parser.parse_args())
-    print("Goda approval, reconnect, question, history, resume and interrupt passed")
+    print("Goda harness selection, approval, reconnect, question, history, resume and interrupt passed")

@@ -8,11 +8,14 @@ local status = require("mimori.status")
 local choices, confirmations = 0, 0
 vim.ui.select = function(items, _, choose)
   choices = choices + 1
-  if step == "approve" then
+  if step == "start" then
+    assert(#items == 1 and items[1].provider == "codex", "only the local CLI should be offered")
+    choose(items[1], 1)
+  elseif step == "approve" then
     assert(items[2] == "blue")
     choose(items[2], 2)
   else
-    choose(items[1], 1)
+    error("unexpected harness prompt on resume")
   end
 end
 vim.fn.confirm = function(_, options)
@@ -23,7 +26,6 @@ end
 mimori.setup({
   binary = env.MIMORI_TEST_HOST,
   state_dir = env.HOME .. "/state",
-  profiles = { { id = "codex", provider = "codex", label = "Codex" } },
   history = true,
 })
 
@@ -54,6 +56,29 @@ local function submit(command)
   end)
   vim.cmd.stopinsert()
   vim.fn.feedkeys(vim.keycode("<CR>"), "xt")
+end
+
+local function change_harness(cancel)
+  local picker = vim.ui.select
+  local offered
+  vim.ui.select = function(items, _, choose)
+    offered = {}
+    for i, item in ipairs(items) do
+      offered[item.provider] = i
+    end
+    local index = offered.claude
+    if cancel then
+      choose(nil)
+    else
+      choose(items[index], index)
+    end
+  end
+  vim.cmd("MimoriProfile")
+  await("available harnesses", function()
+    return offered ~= nil
+  end)
+  vim.ui.select = picker
+  assert(offered.codex and offered.claude and not offered.bedrock, vim.inspect(offered))
 end
 
 local saved = env.HOME .. "/thread-id"
@@ -105,6 +130,9 @@ else
     await("unarchive", function()
       return not thread().archived
     end)
+    if env.MIMORI_TEST_CLAUDE == "1" then
+      change_harness(true)
+    end
   else
     -- The runner stopped the daemon. Verify saved history before a new turn.
     chat("completed", "stream-end")
@@ -118,6 +146,17 @@ else
       return vim.bo.filetype == "mimori-input"
     end)
     assert(choices == 0, "profile selection must survive editor restarts")
+    assert(vim.b.mimori_header:find("Codex") and text() == "unsent")
+    if env.MIMORI_TEST_CLAUDE == "1" then
+      change_harness(false)
+      assert(vim.b.mimori_header:find("Claude") and text() == "unsent")
+      vim.cmd("tabnew")
+      vim.cmd("MimoriNew another")
+      await("explicitly changed harness", function()
+        return vim.bo.filetype == "mimori-input" and vim.b.mimori_header:find("Claude")
+      end)
+      assert(choices == 0 and thread().ref.profile == "codex")
+    end
   end
   assert(confirmations == 1)
 end

@@ -12,11 +12,11 @@ started outside Mimori stay under the control of their original client.
 ## Try it
 
 Use Neovim 0.12 or later with [goda.vim](https://github.com/Shougo/goda.vim)
-0.12 on the runtime path. From this checkout, build the personal runtime and
+0.12 on the runtime path. From this checkout, build the runtime and
 the editor plugin together.
 
 ```sh
-nix build .#personal .#neovim --out-link result-mimori
+nix build .#default .#neovim --out-link result-mimori
 ```
 
 For a standalone test, run the following from the same directory in a Neovim
@@ -29,36 +29,40 @@ vim.opt.runtimepath:prepend(checkout .. "/result-mimori-1")
 require("mimori").setup({
   binary = checkout .. "/result-mimori/bin/mimori-goda",
   state_dir = vim.fs.joinpath(vim.env.HOME, ".local/state/mimori-v2/personal"),
-  profiles = {
-    { id = "codex", provider = "codex", label = "Codex · ChatGPT" },
-    { id = "claude", provider = "claude", label = "Claude Code · Personal" },
-  },
   split = "below",
   history = false,
   notify = true,
 })
 ```
 
-Open a project and run `:MimoriNew`. Choose a harness, type a prompt and
-press Ctrl-S. The first choice is saved for new threads in this state
-directory. `:MimoriProfile` changes the default explicitly. Opening or
-replying to an existing thread always uses its original profile. The picker
-checks local prerequisites. Each harness verifies its own login when asked to
-work. If a configured profile disappears or fails authentication, Mimori
-keeps the selection and does not send your prompt to another account.
+Open a project and run `:MimoriNew`. If there is no saved choice, select
+a locally available harness, even if only one is available. Type a prompt
+and press Ctrl-S. Cancelling the picker preserves the draft and leaves
+the saved choice unchanged.
 
-### Choose the runtime
+Mimori reads the local selection from `default-profile` in the state directory
+for each new draft. Use `:MimoriProfile` or press `H` in a new draft to
+change it. Existing conversations always use their original harness.
+Opening the thread list or sidebar never chooses a harness.
 
-| Build | Profiles | Prerequisites |
+### Local availability
+
+All Nix frontends use the same runtime. The `personal` and `business` package
+names are aliases for `default`. Choose a separate state directory for each
+account environment. The editor configuration needs no harness settings.
+
+| Harness | Local requirements for the picker | Sign-in for sending |
 | --- | --- | --- |
-| `.#default` | `codex` | Install `codex` on PATH and sign in with ChatGPT using `codex login`. |
-| `.#personal` | `codex`, `claude` | For Claude, install the official `claude` executable on PATH, sign in with `claude auth login` and check `claude auth status`. |
-| `.#business` | `bedrock` | Supply the intended AWS identity, `AWS_REGION` and `MIMORI_BEDROCK_MODEL` when starting the daemon. |
+| Codex | `codex` on PATH | Sign in with ChatGPT using `codex login`. |
+| Claude Code | `claude` on PATH | Use `claude auth login` and check `claude auth status`. |
+| Claude Code via Bedrock | `AWS_REGION` and `MIMORI_BEDROCK_MODEL` | Supply the intended AWS identity to the daemon. |
 
-The personal and business builds both include Node and the Claude SDK.
-Declare only the desired profiles in each environment. For business use
-`profiles = { { provider = "bedrock" } }` with a separate state directory.
-Mimori never asks you to copy a subscription token into a profile.
+The Nix runtime includes Node and the Claude SDK. A direct Go build without
+the SDK supports only Codex. The picker checks local prerequisites without
+launching a session. Each harness verifies its own login when asked to work.
+If a saved harness becomes unavailable, Mimori keeps the preference and
+draft. Pick another harness explicitly to change the destination.
+
 For the authentication and tool boundaries see the [Claude adapter](providers/claude/README.md).
 Codex runs its app server with workspace-write and on-request approvals.
 This adapter enables user input in default mode for that process. The
@@ -102,7 +106,7 @@ Set `split` to `below`, `above`, `left` or `right`. Change local keys with
 `read`, `open`, `toggle_archived`, `reply`, `list`, `allow` and `deny`.
 The default highlight links are `MimoriRunning`, `MimoriWaiting`, `MimoriDone`,
 `MimoriError`, `MimoriMuted` and `MimoriRole`. Restart Neovim to change the
-configured state directory, profile definitions or bindings.
+configured state directory or bindings.
 
 ## Status API
 
@@ -134,8 +138,8 @@ is running, including when a known active thread is hidden. Set
 
 Use one private state directory per account environment. The default is
 `MIMORI_STATE_DIR` or `stdpath("state") .. "/mimori-v2"`. Set the same explicit
-absolute path in Neovim and Nagi when their app names differ. Keep a profile
-ID stable for its account. The daemon retains its launch environment.
+absolute path in Neovim and Nagi when their app names differ. The daemon
+retains its launch environment.
 
 Opening the list does not launch a harness. Goda communicates over a private
 Unix socket. Closing an editor leaves active turns and pending requests in

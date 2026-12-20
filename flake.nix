@@ -22,13 +22,13 @@
               cp -R node_modules bedrock.js bridge.js package.json "$out/"
             '';
           };
-          mkRuntime = withClaude: pkgs.buildGoModule {
+          runtime = pkgs.buildGoModule {
             pname = "mimori-goda";
             version = "2.0.0-dev";
             src = self;
             vendorHash = "sha256-Vsak5NCcsSBGb1aMArlwPrNR3QKN7XW7p6yyayQ0mh4=";
             subPackages = [ "cmd/mimori-goda" ];
-            ldflags = pkgs.lib.optionals withClaude [
+            ldflags = [
               "-X github.com/ttak0422/mimori/v2/internal/runtime.node=${node}/bin/node"
               "-X github.com/ttak0422/mimori/v2/internal/runtime.bridge=${claude}/bridge.js"
             ];
@@ -40,9 +40,10 @@
             mkdir -p "$out"
             cp -R ${./lua} "$out/lua"
           '';
-          default = mkRuntime false;
-          personal = mkRuntime true;
-          business = mkRuntime true;
+          default = runtime;
+          # Keep existing build commands working without selecting a harness.
+          personal = runtime;
+          business = runtime;
         });
       checks = eachSystem (system:
         let
@@ -55,12 +56,12 @@
             hash = "sha256-O/DGGOWdCVQSFoZ2KH0WYALdYpQ3AUvuwv+UoRkx4Zw=";
           };
         in {
-          inherit (packages) default business;
+          inherit (packages) default;
           editor = pkgs.runCommand "mimori-editor-tests" {
             nativeBuildInputs = [ pkgs.python3 pkgs.neovim-unwrapped ];
           } ''
             nvim -u NONE -i NONE -n --headless -l ${./tests/editor.lua} ${packages.neovim}
-            python3 ${./tests/e2e}/run.py ${packages.default}/bin/mimori-goda ${goda} ${packages.neovim}
+            python3 ${./tests/e2e}/run.py ${packages.default}/bin/mimori-goda ${goda} ${packages.neovim} --with-claude
             touch "$out"
           '';
         });

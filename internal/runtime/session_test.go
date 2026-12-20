@@ -11,6 +11,40 @@ import (
 	"github.com/ttak0422/mimori/v2/internal/turn"
 )
 
+func TestListBeforeSelection(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "state")
+	for _, provider := range []string{"codex", "claude", "bedrock"} {
+		r, err := Call(Request{Op: "list", Dir: root, Provider: provider})
+		if err != nil || r.Error != "" || r.Threads == nil || len(r.Threads) != 0 {
+			t.Fatalf("%s before selection: %+v %v", provider, r, err)
+		}
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("listing created state before selection: %v", err)
+	}
+	// A saved session stays visible when its executable is no longer present.
+	t.Setenv("PATH", "")
+	dir := filepath.Join(root, "claude")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "threads.json")
+	if err := os.WriteFile(file, []byte(`[{"ID":"previous"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	q := Request{Op: "list", Dir: root, Provider: "claude"}
+	r, err := Call(q)
+	if err != nil || len(r.Threads) != 1 || r.Threads[0].ID != "previous" {
+		t.Fatalf("existing session missing: %+v %v", r, err)
+	}
+	if err := os.WriteFile(file, []byte("invalid"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Call(q); err == nil {
+		t.Fatal("corrupt index reported as empty")
+	}
+}
+
 func TestHistoryAndUnreadAfterDisconnect(t *testing.T) {
 	dir := t.TempDir()
 	m, err := load(dir, "codex")
