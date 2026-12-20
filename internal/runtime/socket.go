@@ -32,7 +32,7 @@ func private(dir string) error {
 }
 
 func socket(dir, provider string) (string, error) {
-	if provider != "codex" && provider != "bedrock" {
+	if provider != "codex" && provider != "bedrock" && provider != "claude" {
 		return "", errors.New("unknown provider")
 	}
 	if err := private(dir); err != nil {
@@ -48,6 +48,28 @@ func socket(dir, provider string) (string, error) {
 
 func Call(q Request) (Response, error) {
 	var result Response
+	if q.Op == "probe" {
+		switch q.Provider {
+		case "codex":
+			if _, err := exec.LookPath("codex"); err != nil {
+				return result, errors.New("codex is not on PATH")
+			}
+		case "claude", "bedrock":
+			if node == "" || bridge == "" {
+				return result, errors.New("this build does not include the Claude SDK")
+			}
+			if q.Provider == "claude" {
+				if _, err := exec.LookPath("claude"); err != nil {
+					return result, errors.New("claude is not on PATH")
+				}
+			} else if os.Getenv("AWS_REGION") == "" || os.Getenv("MIMORI_BEDROCK_MODEL") == "" {
+				return result, errors.New("set AWS_REGION and MIMORI_BEDROCK_MODEL")
+			}
+		default:
+			return result, errors.New("unknown provider")
+		}
+		return result, nil
+	}
 	if !filepath.IsAbs(q.Dir) {
 		return result, errors.New("missing state directory")
 	}

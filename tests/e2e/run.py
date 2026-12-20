@@ -1,0 +1,89 @@
+"""Run three isolated editors against the real Goda host and a local Codex fixture."""
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+here = Path(__file__).resolve().parent
+
+
+def stop_daemon(home):
+    # Use the process serving this test's unique profile, even if the
+    # Codex fixture failed to start. No PID files or process name matches.
+    profile = home / "state/codex"
+    digest = hashlib.sha256(os.fsencode(profile)).hexdigest()
+    endpoint = Path(f"/tmp/mimori-{os.getuid()}-{digest}/run.sock")
+    if endpoint.is_socket():
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(3)
+            connection.connect(str(endpoint))
+            if sys.platform == "darwin":
+                pid = connection.getsockopt(0, 2)  # SOL_LOCAL, LOCAL_PEERPID
+            else:
+                creds = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                pid, _, _ = struct.unpack("iII", creds)
+            if pid <= 1 or os.getsid(pid) != pid:
+                raise RuntimeError("expected a detached daemon for the test profile")
+            os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 5
+        with (profile / "daemon.lock").open() as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.02)
+        endpoint.unlink(missing_ok=True)
+    if endpoint.parent.is_dir():
+        endpoint.parent.rmdir()
+
+
+def check(home, args):
+    (home / "project").mkdir()
+    (home / "bin").mkdir()
+    codex = home / "bin/codex"
+    codex.write_text(f"#!{sys.executable}\n" + (here / "codex.py").read_text())
+    codex.chmod(0o700)
+    nvim = shutil.which("nvim")
+    assert nvim, "nvim must be on PATH"
+
+    def editor(step, expected):
+        env = dict(HOME=home, PATH=codex.parent, NVIM_APPNAME=f"nvim-{step}",
+                   MIMORI_TEST_HOST=args.host.resolve(), MIMORI_TEST_STEP=step,
+                   MIMORI_TEST_GODA=args.goda.resolve(), MIMORI_TEST_PLUGIN=args.plugin.resolve())
+        subprocess.run([nvim, "--headless", "-u", "NONE", "-i", "NONE", "-n",
+                        "-l", here / "editor.lua"], env=env, cwd=home / "project",
+                       check=True, timeout=30)
+        events = (home / "events").read_text().splitlines()
+        assert events == expected, (step, events)
+
+    started = ["thread/start", "first"]
+    answered = started + ["accept", "blue"]
+    try:
+        editor("start", started)
+        editor("approve", answered)
+        stop_daemon(home)
+        editor("resume", answered + ["thread/resume", "again", "turn/interrupt"])
+    finally:
+        stop_daemon(home)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", type=Path, help="mimori-goda executable")
+    parser.add_argument("goda", type=Path, help="goda.vim runtime path")
+    parser.add_argument("plugin", type=Path, nargs="?", default=here.parents[1])
+    with tempfile.TemporaryDirectory() as tmp:
+        check(Path(tmp).resolve(), parser.parse_args())
+    print("Goda approval, reconnect, question, history, resume and interrupt passed")

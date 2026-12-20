@@ -1,62 +1,157 @@
 # Mimori v2
 
-Mimori is a local service for managing coding sessions from your editor.
-The goal is to start a task, switch projects, and come back to the same
-conversation and any pending approvals, even after restarting the editor.
+Mimori runs coding sessions from Neovim and Nagi. Open a thread in an editing
+split, send a message, switch tabs and come back to a pending approval or
+question. An independent daemon owns each harness. Komado can display the
+status of those threads, and is optional.
 
-**Development status.** The v2 branch is under development. The runtime and
-editor integration are not yet available as a working release. The original
-Mimori on `main` keeps its own installation and data.
+This branch is a development build. Use a fresh state directory separate
+from Mimori on `main` and from earlier v2 experiments. Existing sessions
+started outside Mimori stay under the control of their original client.
 
-## Accounts and providers
+## Try it
 
-Choose the provider and account for each environment. Personal use does
-not require an AWS account.
+Use Neovim 0.12 or later with [goda.vim](https://github.com/Shougo/goda.vim)
+0.12 on the runtime path. From this checkout, build the personal runtime and
+the editor plugin together.
 
-| Environment | Sign-in path | Current progress |
+```sh
+nix build .#personal .#neovim --out-link result-mimori
+```
+
+For a standalone test, run the following from the same directory in a Neovim
+instance that has goda.vim. Use absolute paths if you keep this setup in your
+configuration. The plugin registers buffer-local keys only.
+
+```lua
+local checkout = vim.fn.getcwd()
+vim.opt.runtimepath:prepend(checkout .. "/result-mimori-1")
+require("mimori").setup({
+  binary = checkout .. "/result-mimori/bin/mimori-goda",
+  state_dir = vim.fs.joinpath(vim.env.HOME, ".local/state/mimori-v2/personal"),
+  profiles = {
+    { id = "codex", provider = "codex", label = "Codex · ChatGPT" },
+    { id = "claude", provider = "claude", label = "Claude Code · Personal" },
+  },
+  split = "below",
+  history = false,
+  notify = true,
+})
+```
+
+Open a project and run `:MimoriNew`. Choose a harness, type a prompt and
+press Ctrl-S. The first choice is saved for new threads in this state
+directory. `:MimoriProfile` changes the default explicitly. Opening or
+replying to an existing thread always uses its original profile. The picker
+checks local prerequisites. Each harness verifies its own login when asked to
+work. If a configured profile disappears or fails authentication, Mimori
+keeps the selection and does not send your prompt to another account.
+
+### Choose the runtime
+
+| Build | Profiles | Prerequisites |
 | --- | --- | --- |
-| Personal Codex | Sign in to Codex with ChatGPT using an eligible plan. | The [App Server transport](https://github.com/ttak0422/mimori/pull/6) can read an existing ChatGPT login. A full turn billed against a subscription has not been tested. |
-| Personal Claude Code | Sign in directly through the official Claude Code client with your own subscription. | Planned. Mimori does not yet run sessions using this sign-in path. |
-| Work Claude Code | Use the AWS identity and region configured for Amazon Bedrock. | The [Claude Agent SDK adapter](https://github.com/ttak0422/mimori/pull/7) targets Bedrock only. Tests use a local fixture. Live AWS access and organization policies remain unverified. |
+| `.#default` | `codex` | Install `codex` on PATH and sign in with ChatGPT using `codex login`. |
+| `.#personal` | `codex`, `claude` | For Claude, install the official `claude` executable on PATH, sign in with `claude auth login` and check `claude auth status`. |
+| `.#business` | `bedrock` | Supply the intended AWS identity, `AWS_REGION` and `MIMORI_BEDROCK_MODEL` when starting the daemon. |
 
-Mimori's design keeps credentials, settings, session IDs and storage separate
-for each environment. If authentication fails, the operation must stop in
-that environment. A work request must never fall back to a personal account.
+The personal and business builds both include Node and the Claude SDK.
+Declare only the desired profiles in each environment. For business use
+`profiles = { { provider = "bedrock" } }` with a separate state directory.
+Mimori never asks you to copy a subscription token into a profile.
+For the authentication and tool boundaries see the [Claude adapter](providers/claude/README.md).
+Codex runs its app server with workspace-write and on-request approvals.
+This adapter enables user input in default mode for that process. The
+Codex integration tests used CLI 0.177.3. Actual account eligibility,
+organization policies and billing have not been verified.
 
-See [Codex authentication](https://developers.openai.com/codex/auth/),
-[Claude Code authentication](https://code.claude.com/docs/en/authentication)
-and [Anthropic's credential policy](https://code.claude.com/docs/en/legal-and-compliance).
-Mimori will not ask you to copy subscription tokens into its configuration.
+## Working with threads
 
-## How sessions will work
+| Command | Action |
+| --- | --- |
+| `:Mimori`, `:MimoriAll` | Open the list of active and recent threads, or include archived threads. |
+| `:MimoriNew [text]` | Open a draft for the current directory. A range appends the selected lines. Nothing is sent yet. |
+| `:MimoriSend [text]` | Reply to the current thread. |
+| `:MimoriProfile` | Pick the profile for new threads. In a new draft it also changes that draft's target. |
+| `:MimoriStop` | Confirm interruption of the selected turn. |
+| `:MimoriStatus`, `:MimoriRefresh` | Check the selected profile and connection errors, or refresh the views. |
 
-- A Go daemon owns provider processes and tracks threads, turns and approvals.
-  Disconnecting an editor leaves the daemon running. On reconnect, the editor
-  requests the current state and outstanding decisions.
-- Provider events determine progress and completion. Mimori requires no hooks,
-  transcript scanning or manual progress reports. Sessions started outside
-  Mimori stay under the original client's control.
-- The planned Neovim client uses goda.vim and Komado. Other clients can use
-  the same local service independently of Neovim.
+| Buffer | Keys |
+| --- | --- |
+| Thread list | Enter opens a thread. `A` toggles archived rows. |
+| Conversation | `i` opens a reply, Backspace returns to the list. `y` confirms one approval or answers a question. `d` explicitly declines. Cancel a question picker to leave it pending. |
+| List and conversation | `n` starts a draft, `x` stops, `p` pins, `a` archives or restores, `m` marks the current result read, `r` refreshes, `q` hides. |
+| Draft | Ctrl-S sends in insert or normal mode. In normal mode Enter also sends, `H` selects a harness for a new thread and `q` hides the draft. Use `:bwipeout!` to discard it. |
 
-## Running the development build
+Drafts remain in this editor, one per reply target and one new draft per tab.
+A running or archived thread rejects additional sends. An ambiguous send
+leaves the draft available for inspection. Check the thread before retrying.
+If a harness reports failure, reply to edit the last input while the daemon
+still has it. A failed launch without a native session opens a fresh draft.
 
-Build the goda.vim host with `nix build .#default` for personal Codex or
-`nix build .#business` to include the Claude SDK and Node. The editor registers
-`result/bin/mimori-goda` under the name `mimori`. The host starts a local
-daemon on demand. The daemon exits after 30 minutes without a client when
-no turns are active. Restarting the editor while a turn runs is safe.
+Set `split` to `below`, `above`, `left` or `right`. Change local keys with
+`keys = { submit = "<C-g>", stop = false }`. The other action names are
+`send` (normal Enter), `profile`, `close`, `refresh`, `new`, `pin`, `archive`,
+`read`, `open`, `toggle_archived`, `reply`, `list`, `allow` and `deny`.
+The default highlight links are `MimoriRunning`, `MimoriWaiting`, `MimoriDone`,
+`MimoriError`, `MimoriMuted` and `MimoriRole`. Restart Neovim to change the
+configured state directory, profile definitions or bindings.
 
-Use a ChatGPT login in the Codex CLI on PATH. Codex turns request
-`workspace-write` with on-request approvals. Review commands before accepting.
-For Bedrock, supply AWS credentials, `AWS_REGION` and `MIMORI_BEDROCK_MODEL`
-in the environment that starts the daemon. The daemon retains its launch
-environment. Use a separate state root for each account or profile.
+## Status API
 
-The private provider index stores the cwd, title (first 72 characters of the
-first prompt), provider session ID, timestamp, status, pin and archive flags.
-Recent chat output is held in daemon memory only. After a daemon restart the
-next message resumes the provider session without loading old chat into the UI.
-Providers may maintain their own history independently. Archiving hides a
-thread, it does not delete provider history. A lost connection is shown as
-disconnected. No prompt is automatically retried.
+```lua
+local status = require("mimori.status")
+local rows = status.rows(status.snapshot(), { width = 32, limit = 10 })
+local release = status.subscribe(function(snapshot)
+  rows = status.rows(snapshot, { width = 32, limit = 10 })
+  -- Ask the consuming view to redraw here.
+end)
+-- On Enter, pass the chosen row's ref to require("mimori").open(ref).
+-- When hiding the view, call release().
+```
+
+Snapshots are local copies with `threads`, `errors` and `warnings`. Rows contain
+`text`, `hl` and an optional `ref` with both profile and thread ID. Thread
+summaries expose status, unread and pinned flags, working directory, title,
+and counts of pending questions and approvals. Prompt bodies, provider session
+IDs and approval payloads stay out of this API. The title includes the first
+72 characters of the initial prompt and may itself be sensitive.
+
+The subscription receives a cached snapshot immediately, then updates.
+Visible views share one refresh timer (`interval = 600` milliseconds).
+Notifications track pending decisions and turn outcomes while the editor
+is running, including when a known active thread is hidden. Set
+`notify = false` to stop watching hidden work once views unsubscribe.
+
+## State and recovery
+
+Use one private state directory per account environment. The default is
+`MIMORI_STATE_DIR` or `stdpath("state") .. "/mimori-v2"`. Set the same explicit
+absolute path in Neovim and Nagi when their app names differ. Keep a profile
+ID stable for its account. The daemon retains its launch environment.
+
+Opening the list does not launch a harness. Goda communicates over a private
+Unix socket. Closing an editor leaves active turns and pending requests in
+the daemon. It exits after 30 minutes without client requests when idle.
+On reconnect, a stale turn is marked disconnected. An answer is bound to
+one thread, run and request. Mimori never replays it automatically.
+
+The private `threads.json` includes titles, working directories, native
+session IDs, activity timestamps, results and flags. The daemon keeps a bounded
+recent transcript (up to 128 KiB per thread). By default the text disappears
+when the daemon exits. Set `history = true` to include text from turns sent
+by this editor in the index. This can include code, commands and tool output.
+Stored text is plaintext, shared with all clients using that directory.
+Turning the option off does not erase previously recorded turns. Question
+answers are sent directly to the provider. A provider may repeat sensitive
+information in its output or retain separate history. Archive hides a thread
+and leaves its history intact.
+
+## Verification
+
+Run `nix flake check` on a supported host. The editor tests use a temporary
+home, the packaged Goda host and a simulated Codex server across three editor
+processes. They cover approvals, questions, reconnection, pinning, archiving,
+history, resume and interruption. Run `go test -race ./...` for the daemon
+and `npm ci --ignore-scripts && npm test` in `providers/claude` for SDK fixtures.
+The tests do not require a paid model request.

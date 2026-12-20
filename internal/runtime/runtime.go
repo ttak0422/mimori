@@ -21,23 +21,36 @@ import (
 
 type Request struct {
 	Op, Dir, Provider, ID, Run, Decision, Prompt, Cwd string
+	Answers                                           map[string][]string
+	History                                           bool
+	Value                                             *bool
 }
 type Response struct {
-	Threads         []Summary
-	ID, Text, Error string
-	Pending         []Approval
+	Threads                  []Summary
+	ID, Text, Error, Warning string
+	Draft                    string `json:",omitempty"`
+	Pending                  []Approval
 }
 type Summary struct {
 	ID, Title, Cwd, Native, Run, Activity string
 	Updated                               int64
 	Status                                turn.Status
-	Pinned, Archived                      bool
+	Pinned, Archived, Unread              bool
+	Result                                string
+	Questions, Approvals                  int
 }
-type Approval struct{ ID, Text string }
+
+// Only explicitly opted-in chat is written. The wire Summary never carries it.
+type storedThread struct {
+	Summary
+	Transcript string `json:",omitempty"`
+}
 type session struct {
 	Summary
-	text   string
-	active *run
+	text, recorded string
+	failedDraft    string
+	keep           bool
+	active         *run
 }
 type manager struct {
 	sync.Mutex
@@ -46,13 +59,12 @@ type manager struct {
 }
 type run struct {
 	*manager
-	s         *session
-	ctx       context.Context
-	cancel    context.CancelFunc
-	state     *turn.Turn
-	key       turn.Key
-	decisions map[string]chan bool
-	prompts   map[string]string
+	s       *session
+	ctx     context.Context
+	cancel  context.CancelFunc
+	state   *turn.Turn
+	key     turn.Key
+	pending map[string]*prompt
 }
 
 func uid() string {
@@ -72,31 +84,35 @@ func load(dir, provider string) (*manager, error) {
 	if err != nil {
 		return nil, err
 	}
-	var rows []Summary
+	var rows []storedThread
 	if err = json.Unmarshal(b, &rows); err != nil {
 		return nil, err
+	}
+	if rows == nil {
+		return nil, errors.New("expected a thread index array")
 	}
 	for _, s := range rows {
 		if s.ID == "" || m.threads[s.ID] != nil {
 			return nil, errors.New("invalid thread index")
 		}
 		if s.Run != "" {
+			s.Result, s.Unread = s.Run, true
 			s.Run = ""
 			s.Status = turn.Disconnected
 		}
-		m.threads[s.ID] = &session{Summary: s}
+		m.threads[s.ID] = &session{Summary: s.Summary, text: s.Transcript, recorded: s.Transcript}
 	}
 	return m, nil
 }
 
 // Titles use the first 72 characters of the initial prompt. The index excludes
-// chat transcripts, tool arguments and provider activity.
+// pending prompts, answers, provider activity and non-opted-in transcript text.
 func (m *manager) save() error {
-	rows := make([]Summary, 0, len(m.threads))
+	rows := make([]storedThread, 0, len(m.threads))
 	for _, s := range m.threads {
 		row := s.Summary
 		row.Activity = ""
-		rows = append(rows, row)
+		rows = append(rows, storedThread{row, s.recorded})
 	}
 	b, err := json.Marshal(rows)
 	if err != nil {
@@ -125,16 +141,24 @@ func (m *manager) checkpoint() {
 		m.warning = err.Error()
 	}
 }
+func bounded(text string) string {
+	if len(text) <= 128<<10 {
+		return text
+	}
+	text = text[len(text)-(96<<10):]
+	for len(text) > 0 && !utf8.RuneStart(text[0]) {
+		text = text[1:]
+	}
+	return "…\n" + text
+}
+
 func (s *session) append(text string) {
-	s.text += text
-	if len(s.text) > 128<<10 {
-		s.text = s.text[len(s.text)-(96<<10):]
-		for len(s.text) > 0 && !utf8.RuneStart(s.text[0]) {
-			s.text = s.text[1:]
-		}
-		s.text = "…\n" + s.text
+	s.text = bounded(s.text + text)
+	if s.keep {
+		s.recorded = bounded(s.recorded + text)
 	}
 }
+
 func (m *manager) handle(q Request) (out Response) {
 	m.Lock()
 	defer m.Unlock()
@@ -167,6 +191,11 @@ func (m *manager) handle(q Request) (out Response) {
 		if q.ID != "" && s.Native == "" {
 			return Response{Error: "no provider session to resume; create a new thread"}
 		}
+		if q.ID != "" {
+			if st, err := os.Stat(s.Cwd); err != nil || !st.IsDir() {
+				return Response{Error: "working directory unavailable"}
+			}
+		}
 		prev := s.Summary
 		k := turn.Key{Connection: uid(), Thread: s.ID, Turn: uid()}
 		state, err := turn.Start(k)
@@ -174,6 +203,7 @@ func (m *manager) handle(q Request) (out Response) {
 			return Response{Error: err.Error()}
 		}
 		s.Run = k.Turn
+		s.Unread = false
 		s.Status = turn.Running
 		s.Updated = time.Now().UnixMilli()
 		s.Activity = "Starting"
@@ -187,28 +217,41 @@ func (m *manager) handle(q Request) (out Response) {
 			return Response{Error: err.Error()}
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		r := &run{manager: m, s: s, ctx: ctx, cancel: cancel, state: state, key: k, decisions: map[string]chan bool{}, prompts: map[string]string{}}
+		r := &run{manager: m, s: s, ctx: ctx, cancel: cancel, state: state, key: k, pending: make(map[string]*prompt)}
 		s.active = r
+		s.keep = q.History
+		s.failedDraft = ""
 		s.append("\nYou\n" + q.Prompt + "\n\n" + m.provider + "\n")
 		go r.execute(q.Prompt)
-	case "pin", "archive":
+	case "pin", "archive", "read":
 		if s == nil {
 			return Response{Error: "select a thread"}
 		}
-		pinned, archived := s.Pinned, s.Archived
-		if q.Op == "pin" {
+		prev := s.Summary
+		if q.Op == "read" {
+			if s.Result == "" || s.Result != q.Run || s.Run != "" {
+				return Response{Error: "result has changed"}
+			}
+			s.Unread = false
+		} else if q.Op == "pin" {
 			s.Pinned = !s.Pinned
+			if q.Value != nil {
+				s.Pinned = *q.Value
+			}
 		} else {
 			if s.active != nil {
 				return Response{Error: "stop the running thread before archiving"}
 			}
 			s.Archived = !s.Archived
+			if q.Value != nil {
+				s.Archived = *q.Value
+			}
 		}
 		if err := m.save(); err != nil {
-			s.Pinned, s.Archived = pinned, archived
+			s.Summary = prev
 			return Response{Error: err.Error()}
 		}
-	case "stop", "allow", "deny":
+	case "stop", "allow", "deny", "answer":
 		if s == nil || s.active == nil || q.Run != s.Run {
 			return Response{Error: "turn has changed"}
 		}
@@ -221,12 +264,9 @@ func (m *manager) handle(q Request) (out Response) {
 			s.Activity = "Stopping"
 			r.cancel()
 		} else {
-			if err := r.state.Claim(r.key, q.Decision); err != nil {
+			if err := r.resolve(q); err != nil {
 				return Response{Error: err.Error()}
 			}
-			r.decisions[q.Decision] <- q.Op == "allow"
-			delete(r.decisions, q.Decision)
-			delete(r.prompts, q.Decision)
 			s.Status = r.state.Snapshot().Status
 		}
 	default:
@@ -234,7 +274,17 @@ func (m *manager) handle(q Request) (out Response) {
 	}
 	out.Threads = make([]Summary, 0, len(m.threads))
 	for _, t := range m.threads {
-		out.Threads = append(out.Threads, t.Summary)
+		row := t.Summary
+		if t.active != nil {
+			for _, id := range t.active.state.Snapshot().Pending {
+				if len(t.active.pending[id].Questions) > 0 {
+					row.Questions++
+				} else {
+					row.Approvals++
+				}
+			}
+		}
+		out.Threads = append(out.Threads, row)
 	}
 	sort.Slice(out.Threads, func(i, j int) bool {
 		a, b := out.Threads[i], out.Threads[j]
@@ -252,13 +302,14 @@ func (m *manager) handle(q Request) (out Response) {
 	if s != nil {
 		out.ID = s.ID
 		out.Text = s.text
+		out.Draft = s.failedDraft
 		if s.active != nil {
 			for _, id := range s.active.state.Snapshot().Pending {
-				out.Pending = append(out.Pending, Approval{id, s.active.prompts[id]})
+				out.Pending = append(out.Pending, s.active.pending[id].Approval)
 			}
 		}
 	}
-	out.Error = m.warning
+	out.Warning = m.warning
 	return out
 }
 
@@ -282,7 +333,13 @@ func (r *run) execute(prompt string) {
 		r.state.Finish(r.key, status)
 	}
 	r.s.Status = r.state.Snapshot().Status
+	// A login or quota failure may arrive after send was accepted. Keep
+	// the user's exact input for explicit editing, never automatic replay.
+	if r.s.Status == turn.Failed {
+		r.s.failedDraft = prompt
+	}
 	r.s.Activity = ""
+	r.s.Result, r.s.Unread = r.key.Turn, true
 	r.s.Run = ""
 	r.s.active = nil
 	r.s.Updated = time.Now().UnixMilli()
@@ -305,26 +362,3 @@ func (r *run) sessionID(id string) error {
 }
 func (r *run) activity(text string) { r.Lock(); defer r.Unlock(); r.s.Activity = text }
 func (r *run) write(text string)    { r.Lock(); defer r.Unlock(); r.s.append(text) }
-func (r *run) ask(text string) (string, <-chan bool) {
-	r.Lock()
-	defer r.Unlock()
-	id := uid()
-	ch := make(chan bool, 1)
-	if len(text) > 65536 || r.state.Request(r.key, id) != nil {
-		ch <- false
-		return "", ch
-	}
-	r.decisions[id] = ch
-	r.prompts[id] = text
-	r.s.Status = turn.Waiting
-	return id, ch
-}
-func (r *run) expire(id string) {
-	r.Lock()
-	defer r.Unlock()
-	if r.s.active == r && r.state.Claim(r.key, id) == nil {
-		delete(r.prompts, id)
-		delete(r.decisions, id)
-		r.s.Status = r.state.Snapshot().Status
-	}
-}

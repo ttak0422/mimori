@@ -36,9 +36,33 @@
           };
         in {
           inherit claude;
+          neovim = pkgs.runCommand "mimori-nvim" {} ''
+            mkdir -p "$out"
+            cp -R ${./lua} "$out/lua"
+          '';
           default = mkRuntime false;
+          personal = mkRuntime true;
           business = mkRuntime true;
         });
-      checks = eachSystem (system: { inherit (self.packages.${system}) default business; });
+      checks = eachSystem (system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          packages = self.packages.${system};
+          goda = pkgs.fetchFromGitHub {
+            owner = "Shougo";
+            repo = "goda.vim";
+            rev = "dbaf180e128608146ab0e4176860b5f7ed15a90e";
+            hash = "sha256-O/DGGOWdCVQSFoZ2KH0WYALdYpQ3AUvuwv+UoRkx4Zw=";
+          };
+        in {
+          inherit (packages) default business;
+          editor = pkgs.runCommand "mimori-editor-tests" {
+            nativeBuildInputs = [ pkgs.python3 pkgs.neovim-unwrapped ];
+          } ''
+            nvim -u NONE -i NONE -n --headless -l ${./tests/editor.lua} ${packages.neovim}
+            python3 ${./tests/e2e}/run.py ${packages.default}/bin/mimori-goda ${goda} ${packages.neovim}
+            touch "$out"
+          '';
+        });
     };
 }
