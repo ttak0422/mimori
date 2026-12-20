@@ -15,16 +15,17 @@ func TestManagedThread(t *testing.T) {
 	// This executable speaks the real wire protocol but never runs a command.
 	program := `#!/bin/sh
 while IFS= read -r line; do
+ ticket=${line%%,*}
  case "$line" in
  *'"id":"init"'*) echo '{"id":"init","result":{}}';;
- *'"id":"thread"'*) echo '{"id":"thread","result":{"thread":{"id":"native"}}}';;
- *'"id":"turn"'*)
- echo '{"id":"turn","result":{"turn":{"id":"t"}}}'
+ *'"method":"thread/start"'*|*'"method":"thread/resume"'*) echo "$ticket"',"result":{"thread":{"id":"native"}}}';;
+ *'"method":"turn/start"'*)
+ echo "$ticket"',"result":{"turn":{"id":"t"}}}'
  echo '{"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"native","turnId":"t","command":"test"}}';;
  *'"id":7'*)
  echo '{"method":"item/agentMessage/delta","params":{"threadId":"native","turnId":"t","delta":"answer"}}'
  echo '{"method":"turn/completed","params":{"threadId":"native","turn":{"id":"t","status":"completed"}}}';;
- *'"id":"interrupt"'*) echo '{"method":"turn/completed","params":{"threadId":"native","turn":{"id":"t","status":"interrupted"}}}';;
+ *'"method":"turn/interrupt"'*) echo '{"method":"turn/completed","params":{"threadId":"native","turn":{"id":"t","status":"interrupted"}}}';;
  esac
 done
 `
@@ -36,6 +37,7 @@ done
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(m.close)
 	cwd := t.TempDir()
 	req := Request{Provider: "codex", Op: "send", Prompt: "hello", Cwd: cwd}
 	started := m.handle(req)
@@ -88,10 +90,12 @@ done
 	if m.handle(decision).Error == "" {
 		t.Fatal("duplicate decision")
 	}
+	m.close()
 	m, err = load(dir, "codex")
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(m.close)
 	if m.threads[req.ID].text != "" || m.threads[req.ID].Native != "native" {
 		t.Fatal("bad restore")
 	}

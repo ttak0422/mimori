@@ -54,12 +54,39 @@ type session struct {
 	failedDraft    string
 	keep           bool
 	active         *run
+	claude         *claudeProcess
 }
 type manager struct {
 	sync.Mutex
 	file, provider, warning string
 	threads                 map[string]*session
+	codexServers            codexPool
+	turns                   sync.WaitGroup
+	idleDuration            time.Duration
+	closed                  bool
 }
+
+func (m *manager) idleTimeout() time.Duration {
+	if m.idleDuration > 0 {
+		return m.idleDuration
+	}
+	return 2 * time.Minute
+}
+
+func (m *manager) close() {
+	m.Lock()
+	m.closed = true
+	for _, s := range m.threads {
+		if s.active != nil {
+			s.active.cancel()
+		}
+	}
+	m.Unlock()
+	m.codexServers.close()
+	m.closeClaude()
+	m.turns.Wait()
+}
+
 type run struct {
 	*manager
 	s       *session
@@ -184,6 +211,9 @@ func (s *session) checkDirectory() error {
 func (m *manager) handle(q Request) (out Response) {
 	m.Lock()
 	defer m.Unlock()
+	if m.closed {
+		return Response{Error: "daemon shutting down"}
+	}
 	if q.Provider != m.provider {
 		return Response{Error: "provider mismatch"}
 	}
@@ -238,7 +268,7 @@ func (m *manager) handle(q Request) (out Response) {
 		s.keep = q.History
 		s.failedDraft = ""
 		s.append("\nYou\n" + q.Prompt + "\n\n" + m.provider + "\n")
-		go r.execute(q.Prompt)
+		m.turns.Go(func() { r.execute(q.Prompt) })
 	case "pin", "archive", "read":
 		if s == nil {
 			return Response{Error: "select a thread"}

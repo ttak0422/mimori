@@ -1,16 +1,30 @@
 // One SDK query per child. Only the parent may answer a live tool request.
 import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import { start } from "./bedrock.js";
 
 const input = createInterface({ input: process.stdin });
-const send = (event) => process.stdout.write(JSON.stringify(event) + "\n");
 const pending = new Map();
 let handle;
+let prompts;
+let active;
+let lastRun;
 let sequence = 0;
 
-function request(event, signal) {
+function send(event) {
+  process.stdout.write(JSON.stringify({ run: active.run, ...event }) + "\n");
+}
+
+function finishTurn() {
+  for (const reply of pending.values()) reply(null);
+  active = undefined;
+}
+
+async function request(event, signal) {
+  if (!active || active.stopping || signal.aborted) return null;
+  const owner = active;
   const id = String(++sequence);
-  return new Promise((resolve) => {
+  const reply = await new Promise((resolve) => {
     const finish = (reply) => {
       pending.delete(id);
       signal.removeEventListener("abort", cancel);
@@ -24,6 +38,7 @@ function request(event, signal) {
     signal.addEventListener("abort", cancel, { once: true });
     send({ ...event, id });
   });
+  return active === owner && !owner.stopping ? reply : null;
 }
 
 async function decide(name, args, signal) {
@@ -106,17 +121,17 @@ async function run({ provider, cli, prompt, resume, model }) {
     ask,
     tools: ["Read", "Glob", "Grep", "Edit", "Write", "Bash", "AskUserQuestion"],
   });
-  let streamed = false;
-  let hasText = false;
   function writeText(text) {
-    if (text.trim()) hasText = true;
+    if (text.trim()) active.hasText = true;
     send({ kind: "text", text });
   }
   for await (const event of handle.messages()) {
+    // Informational SDK events may arrive between completed turns.
+    if (!active) continue;
     const m = event.message;
     if (event.type === "result") {
       // The terminal result can be the only source of answer text.
-      if (event.status === "completed" && !hasText && m.result)
+      if (event.status === "completed" && !active.hasText && m.result)
         writeText(m.result);
       send({
         kind: "end",
@@ -127,24 +142,25 @@ async function run({ provider, cli, prompt, resume, model }) {
             ? m.result || m.errors?.join("\n") || "Claude failed"
             : "",
       });
+      finishTurn();
     } else if (m.type === "system" && m.subtype === "init") {
       send({ kind: "session", id: m.session_id });
     } else if (m.type === "stream_event") {
       const e = m.event;
-      if (e.type === "message_start") streamed = false;
+      if (e.type === "message_start") active.streamed = false;
       if (
         e.type === "content_block_delta" &&
         e.delta.type === "text_delta" &&
         e.delta.text
       ) {
-        streamed = true;
+        active.streamed = true;
         writeText(e.delta.text);
       }
     } else if (m.type === "assistant") {
       // The SDK repeats complete text blocks after streaming their deltas.
       for (const part of m.message.content) {
-        if (part.type === "text" && (streamed || part.text))
-          writeText((streamed ? "" : part.text) + "\n");
+        if (part.type === "text" && (active.streamed || part.text))
+          writeText((active.streamed ? "" : part.text) + "\n");
         if (part.type === "tool_use")
           send({ kind: "activity", text: part.name });
       }
@@ -152,21 +168,56 @@ async function run({ provider, cli, prompt, resume, model }) {
   }
 }
 function fail() {
-  send({
-    kind: "end",
-    status: "failed",
-    text: "Claude SDK connection failed. Check the selected Claude runtime and authentication.",
-  });
-  handle?.close();
+  // A live query may already have acted. EOF lets the parent distinguish
+  // a lost connection from a provider-reported terminal failure.
+  if (active && !(handle && prompts))
+    send({
+      kind: "end",
+      status: "failed",
+      text: "Claude SDK connection failed. Check the selected Claude runtime and authentication.",
+    });
   input.close();
 }
+function begin(msg) {
+  // The parent sends at most one outstanding prompt. Reject overlap and
+  // an immediate replay instead of queueing either on a live CLI.
+  const { run: id, prompt } = msg;
+  if (active || typeof prompt !== "string" || !prompt.trim()) return fail();
+  if (id !== undefined && (typeof id !== "string" || !id)) return fail();
+  if (handle && (!prompts || !id || id === lastRun)) return fail();
+
+  active = { run: id, streamed: false, hasText: false, stopping: false };
+  lastRun = id;
+  if (!handle) {
+    if (msg.provider === "claude-code" && id)
+      prompts = new PassThrough({ objectMode: true });
+    run({ ...msg, prompt: prompts ?? prompt }).then(() => input.close(), fail);
+  }
+  prompts?.write({
+    type: "user",
+    message: { role: "user", content: prompt },
+    parent_tool_use_id: null,
+  });
+}
+
+process.stdout.on("error", () => input.close());
 input.on("close", () => {
-  for (const reply of pending.values()) reply(null);
+  process.stdin.destroy();
+  finishTurn();
+  prompts?.end();
   handle?.close();
 });
 input.on("line", (line) => {
-  const msg = JSON.parse(line);
-  if (!handle) run(msg).then(() => input.close(), fail);
-  else if (msg.stop) handle.interrupt().catch(fail);
-  else pending.get(msg.id)?.(msg);
+  if (input.closed) return;
+  try {
+    const msg = JSON.parse(line);
+    if ("prompt" in msg) return begin(msg);
+    if (!active || msg.run !== active.run || active.stopping) return;
+    if (msg.stop) {
+      active.stopping = true;
+      handle.interrupt().catch(fail);
+    } else pending.get(msg.id)?.(msg);
+  } catch {
+    fail();
+  }
 });

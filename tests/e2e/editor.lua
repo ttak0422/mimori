@@ -117,6 +117,11 @@ else
     chat("completed", "stream-end")
     assert(not text():find("fixture-approval", 1, true), "approval leaked into saved chat")
     assert(choices == 1 and thread().unread)
+    submit("MimoriSend follow-up")
+    chat("completed", "follow-up-ok")
+    assert(thread().ref.id == vim.fn.readfile(saved)[1])
+    assert(thread().approvals == 0 and thread().questions == 0 and thread().unread)
+    assert(text():find("stream-end", 1, true) and not text():find("late-delta", 1, true))
     vim.fn.feedkeys("m", "xt")
     await("mark read", function()
       return not thread().unread
@@ -143,7 +148,8 @@ else
     end
   else
     -- The runner stopped the daemon. Verify saved history before a new turn.
-    chat("completed", "stream-end")
+    chat("completed", "follow-up-ok")
+    assert(text():find("stream-end", 1, true) and not text():find("fixture-approval", 1, true))
     assert(thread().pinned and not thread().archived and not thread().unread)
     submit("MimoriSend again")
     chat("running", "resume-ok")

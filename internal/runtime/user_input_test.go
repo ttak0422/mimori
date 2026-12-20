@@ -17,11 +17,12 @@ func TestCodexUserInput(t *testing.T) {
 	// unrelated question on the same connection with a large integer wire ID.
 	script := `#!/bin/sh
 while IFS= read -r line; do
+ ticket=${line%%,*}
  case "$line" in
  *'"id":"init"'*) echo '{"id":"init","result":{}}';;
- *'"id":"thread"'*) echo '{"id":"thread","result":{"thread":{"id":"native"}}}';;
- *'"id":"turn"'*)
- echo '{"id":"turn","result":{"turn":{"id":"turn-1"}}}'
+ *'"method":"thread/start"'*) echo "$ticket"',"result":{"thread":{"id":"native"}}}';;
+ *'"method":"turn/start"'*)
+ echo "$ticket"',"result":{"turn":{"id":"turn-1"}}}'
  echo '{"id":"expired","method":"item/tool/requestUserInput","params":{"threadId":"native","turnId":"turn-1","questions":[{"id":"obsolete","question":"Old?"}]}}'
  echo '{"method":"serverRequest/resolved","params":{"threadId":"native","requestId":"expired"}}'
  echo '{"id":9007199254740993,"method":"item/tool/requestUserInput","params":{"threadId":"native","turnId":"turn-1","questions":[{"id":"mode","header":"Mode","question":"Which?","options":[{"label":"A","description":"First"},{"label":"B","description":"Second"}]},{"id":"secret","question":"Value?","isSecret":true,"options":null}]}}';;
@@ -40,6 +41,7 @@ done
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(m.close)
 	start := m.handle(Request{Provider: "codex", Op: "send", Cwd: dir, Prompt: "test", History: true})
 	if start.Error != "" {
 		t.Fatal(start.Error)

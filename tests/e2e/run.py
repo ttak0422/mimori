@@ -72,8 +72,9 @@ def check(home, args):
         events = (home / "events").read_text().splitlines()
         assert events == expected, (step, events)
 
-    started = ["thread/start", "first"]
-    answered = started + ["accept", "blue"]
+    launch = ["spawn", "initialize"]
+    started = launch + ["thread/start", "first"]
+    answered = started + ["accept", "blue", "follow-up"]
     try:
         editor("start", started)
         if args.with_claude:
@@ -85,7 +86,7 @@ def check(home, args):
             claude.chmod(0o700)
         editor("approve", answered)
         stop_daemon(home)
-        editor("resume", answered + ["thread/resume", "again", "turn/interrupt"])
+        editor("resume", answered + launch + ["thread/resume", "again", "turn/interrupt"])
         assert not (home / "claude-invoked").exists()
     finally:
         stop_daemon(home)
@@ -99,4 +100,4 @@ if __name__ == "__main__":
     parser.add_argument("--with-claude", action="store_true", help="exercise a host built with the Claude SDK")
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp).resolve(), parser.parse_args())
-    print("Goda harness selection, approval, reconnect, question, history, resume and interrupt passed")
+    print("Goda harness selection, approval, reconnect, question, process reuse, history, resume and interrupt passed")

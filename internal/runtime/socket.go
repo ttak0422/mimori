@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -147,6 +148,7 @@ func Serve(dir, provider string) error {
 	if err != nil {
 		return err
 	}
+	defer m.close()
 	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -155,10 +157,25 @@ func Serve(dir, provider string) error {
 		return err
 	}
 	defer listener.Close()
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, os.Interrupt)
+	defer signal.Stop(stop)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-stop:
+			listener.Close()
+		case <-done:
+		}
+	}()
 	for {
 		listener.SetDeadline(time.Now().Add(30 * time.Minute))
 		conn, err := listener.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			if e, ok := err.(net.Error); ok && e.Timeout() {
 				m.Lock()
 				busy := false

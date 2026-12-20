@@ -89,9 +89,10 @@ exec sleep 5
 `
 			if provider == "codex" {
 				script = `while IFS= read -r line; do
+ ticket=${line%%,*}
  case "$line" in
  *'"id":"init"'*) echo '{"id":"init","result":{}}';;
- *'"id":"thread"'*) echo '{"id":"thread","result":{"thread":{"id":"native"}}}'; break;;
+ *'"method":"thread/start"'*) echo "$ticket"',"result":{"thread":{"id":"native"}}}'; break;;
  esac
 done
 ` + script

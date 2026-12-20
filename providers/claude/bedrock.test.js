@@ -1,5 +1,6 @@
 import http from "node:http";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
@@ -319,11 +320,27 @@ require('node:fs').writeFileSync('launch.json', JSON.stringify({
   receivedSession: process.env.AWS_SESSION_TOKEN === "fixture-session-token",
 }));
 const emit = data => console.log(JSON.stringify(data));
+let prompt;
 createInterface({ input: process.stdin }).on('line', line => {
   const msg = JSON.parse(line);
   if (msg.type === 'control_request') {
     emit({type:'control_response',response:{subtype:'success',request_id:msg.request_id,
       response:{commands:[],agents:[],models:[],account:{}}}});
+    if (msg.request.subtype === 'interrupt')
+      emit({type:'result',subtype:'success',session_id:'fixture',result:'Stopped',is_error:true});
+  } else if (msg.type === 'user' && process.env.TEST_APPROVALS) {
+    prompt = msg.message.content;
+    require('node:fs').appendFileSync('calls', process.pid + ' ' + prompt + '\\n');
+    if (prompt === 'crash') process.exit(1);
+    emit({type:'control_request',request_id:prompt,request:{
+      subtype:'can_use_tool', tool_name:'Write',input:{content:prompt},tool_use_id:'tool-'+prompt
+    }});
+  } else if (msg.type === 'control_response') {
+    const result = prompt + ':' + msg.response.response.behavior;
+    if (prompt === 'first')
+      emit({type:'stream_event',event:{type:'content_block_delta',
+        delta:{type:'text_delta',text:result}}});
+    emit({type:'result',subtype:'success',session_id:'fixture',result,is_error:false});
   } else if (msg.type === 'user') {
     for (const message of ${JSON.stringify(beforeResult)}) emit(message);
     emit({type:'result',subtype:'success',session_id:'fixture',result:'OK',is_error:false});
@@ -335,6 +352,87 @@ createInterface({ input: process.stdin }).on('line', line => {
   const env = { HOME: home, PATH: process.env.PATH };
   return { home, cli, env };
 }
+
+function interactiveCLI(t) {
+  const { home, cli, env } = cliFixture(t);
+  const child = spawnBridge(t, home, { ...env, TEST_APPROVALS: "1" });
+  const write = (msg) => child.stdin.write(JSON.stringify(msg) + "\n");
+  const events = createInterface({ input: child.stdout })[
+    Symbol.asyncIterator
+  ]();
+  async function next(run, kind) {
+    const { value, done } = await events.next();
+    assert.equal(done, false);
+    const event = JSON.parse(value);
+    assert.equal(event.run, run);
+    assert.equal(event.kind, kind, JSON.stringify(event));
+    return event;
+  }
+  write({ provider: "claude-code", cli, run: "r1", prompt: "first" });
+  return { home, child, write, next, events };
+}
+
+test("one Claude Code process serves successive turns with isolated approvals", async (t) => {
+  const { home, write, next, events } = interactiveCLI(t);
+  const first = await next("r1", "approval");
+  write({ run: "r1", id: first.id, allow: true });
+  assert.equal((await next("r1", "text")).text, "first:allow");
+  assert.equal((await next("r1", "end")).status, "completed");
+
+  write({ run: "r2", prompt: "second" });
+  const second = await next("r2", "approval");
+  assert.notEqual(second.id, first.id);
+  write({ run: "r1", id: second.id, allow: true });
+  write({ run: "r1", stop: true });
+  write({ run: "r2", id: second.id, allow: false });
+  assert.equal((await next("r2", "text")).text, "second:deny");
+  assert.equal((await next("r2", "end")).status, "completed");
+
+  write({ run: "r3", prompt: "third" });
+  await next("r3", "approval");
+  write({ run: "r3", stop: true });
+  assert.equal((await next("r3", "end")).status, "failed");
+  assert.equal((await events.next()).done, true);
+  const calls = fs
+    .readFileSync(home + "/calls", "utf8")
+    .trim()
+    .split("\n");
+  const [pid] = calls[0].split(" ");
+  assert.deepEqual(calls, [pid + " first", pid + " second", pid + " third"]);
+});
+
+test("closing a warm bridge releases the query and CLI", async (t) => {
+  const { child, next, write } = interactiveCLI(t);
+  const approval = await next("r1", "approval");
+  write({ run: "r1", id: approval.id, allow: true });
+  await next("r1", "text");
+  await next("r1", "end");
+  const closed = once(child, "close");
+  child.stdin.end();
+  assert.deepEqual(await closed, [0, null]);
+});
+
+test("the bridge rejects a second prompt during a pending approval", async (t) => {
+  const { home, write, next, events } = interactiveCLI(t);
+  await next("r1", "approval");
+  write({ run: "r2", prompt: "unexpected" });
+  assert.equal((await events.next()).done, true);
+  assert.match(fs.readFileSync(home + "/calls", "utf8"), /^\d+ first\n$/);
+});
+
+test("a lost CLI yields EOF without a synthetic result or retry", async (t) => {
+  const { home, write, next, events } = interactiveCLI(t);
+  const approval = await next("r1", "approval");
+  write({ run: "r1", id: approval.id, allow: true });
+  await next("r1", "text");
+  await next("r1", "end");
+  write({ run: "r2", prompt: "crash" });
+  assert.equal((await events.next()).done, true);
+  assert.match(
+    fs.readFileSync(home + "/calls", "utf8"),
+    /^(\d+) first\n\1 crash\n$/,
+  );
+});
 
 async function runCLI(t, { home, cli, env }, options) {
   const child = spawnBridge(t, home, env);

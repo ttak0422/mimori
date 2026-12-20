@@ -56,9 +56,8 @@ function legacyEnvironment(provider, env) {
   };
 }
 
-// A Query is owned by one daemon turn. The caller drains messages() and
-// closes the handle on shutdown. An interrupt acknowledgement alone does
-// not establish a final status.
+// A streamed prompt keeps one CLI alive across turns. A string prompt
+// retains the single-turn behavior used by the legacy adapters.
 export function start({
   cwd,
   env,
@@ -71,12 +70,15 @@ export function start({
   provider,
   cli,
 }) {
+  const streaming =
+    provider === "claude-code" &&
+    typeof prompt?.[Symbol.asyncIterator] === "function";
   if (
     !isAbsolute(cwd) ||
     (provider === "bedrock"
       ? !model?.trim() || cli
       : !cli || !isAbsolute(cli)) ||
-    !prompt?.trim() ||
+    (!streaming && (typeof prompt !== "string" || !prompt.trim())) ||
     !Array.isArray(tools)
   ) {
     throw new Error(
@@ -168,7 +170,7 @@ export function start({
             sessionId: message.session_id,
             message,
           };
-          return;
+          if (!streaming || !ok || stopping) return;
         }
         throw new Error("Claude stream closed without a result");
       } finally {

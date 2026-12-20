@@ -54,14 +54,17 @@ model there. The picker checks local availability without starting a session.
 Mimori remembers the harness choice. Each CLI reads its own settings and
 inherits the environment of the daemon that starts it.
 
-| Harness | Required on `PATH` | Starts on each send | How replies resume |
+| Harness | Required on `PATH` | What stays running between sends | How a new process resumes |
 | --- | --- | --- | --- |
-| Codex | `codex` | Codex app server | Codex thread ID via `thread/resume` |
-| Claude Code | `claude` | Node bridge and Claude Code CLI via the Agent SDK | Claude Code session ID via `resume` |
+| Codex | `codex` | One app server shared by threads in the same working directory | Codex thread ID via `thread/resume` |
+| Claude Code | `claude` | One Node bridge, SDK query and CLI per thread | Claude Code session ID via `resume` |
 
-The daemon stays available between turns. Each send starts fresh harness
-processes, even when replying to an existing thread. Tool calls, approvals
-and answers to questions use the processes already running for that turn.
+The daemon starts each harness on demand and releases its processes after
+two idle minutes. Running turns and pending decisions keep the process
+alive. Opening the thread list or refreshing status does not extend this
+timeout. After an idle release, your next message resumes the saved thread.
+If a connection breaks during a send, check the thread before retrying.
+Mimori never resends the message automatically.
 
 The Nix runtime supports both harnesses. The `personal` and `business`
 packages are aliases for `default`. A plain Go build supports Codex only.
@@ -173,6 +176,7 @@ and leaves its history intact.
 Run `nix flake check` on a supported host. The editor tests use a temporary
 home, the packaged Goda host and a simulated Codex server across three editor
 processes. They cover approvals, questions, reconnection, pinning, archiving,
-history, resume and interruption. Run `go test -race ./...` for the daemon.
+history, process reuse, resume and interruption. Run `go test -race ./...`
+for the daemon.
 The [Codex and Claude Code tests](providers/README.md#verification) use
 local fixtures and require no paid model requests.
