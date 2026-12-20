@@ -37,7 +37,8 @@ done
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := Request{Provider: "codex", Op: "send", Prompt: "hello", Cwd: dir}
+	cwd := t.TempDir()
+	req := Request{Provider: "codex", Op: "send", Prompt: "hello", Cwd: cwd}
 	started := m.handle(req)
 	if started.ID == "" {
 		t.Fatal(started.Error)
@@ -62,7 +63,23 @@ done
 	if m.handle(req).Error == "" {
 		t.Fatal("accepted overlapping turn")
 	}
-	decision := Request{Provider: "codex", Op: "deny", ID: req.ID, Run: pending.Threads[0].Run, Decision: pending.Pending[0].ID}
+	if strings.Contains(string(raw(pending)), "CwdID") {
+		t.Fatal("exposed private directory identity")
+	}
+	// Moving the directory aside and creating a fresh one at the same
+	// path must not authorize a pending command against a different tree.
+	moved := cwd + "-old"
+	if err := os.Rename(cwd, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cwd, 0700); err != nil {
+		t.Fatal(err)
+	}
+	decision := Request{Provider: "codex", Op: "allow", ID: req.ID, Run: pending.Threads[0].Run, Decision: pending.Pending[0].ID}
+	if r := m.handle(decision); !strings.Contains(r.Error, "directory changed") {
+		t.Fatal("accepted a different directory", r)
+	}
+	decision.Op = "deny"
 	if r := m.handle(decision); r.Error != "" {
 		t.Fatal(r.Error)
 	}
@@ -80,12 +97,28 @@ done
 		t.Fatal("bad restore")
 	}
 	req.Prompt = "again"
-	m.handle(req)
+	if r := m.handle(req); !strings.Contains(r.Error, "directory changed") {
+		t.Fatal("resumed after directory replacement and restart", r)
+	}
+	if err := os.Remove(cwd); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(moved, cwd); err != nil {
+		t.Fatal(err)
+	}
+	if r := m.handle(req); r.Error != "" {
+		t.Fatal(r.Error)
+	}
 	pending = await(turn.Waiting)
 	if m.handle(decision).Error == "" {
 		t.Fatal("stale approval")
 	}
-	m.handle(Request{Provider: "codex", Op: "stop", ID: req.ID, Run: pending.Threads[0].Run})
+	if err := os.Remove(cwd); err != nil {
+		t.Fatal(err)
+	}
+	if r := m.handle(Request{Provider: "codex", Op: "stop", ID: req.ID, Run: pending.Threads[0].Run}); r.Error != "" {
+		t.Fatal(r.Error)
+	}
 	await(turn.Interrupted)
 }
 

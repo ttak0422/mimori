@@ -62,7 +62,7 @@ function M.setup(config)
         local selected = table.concat(api.nvim_buf_get_lines(0, c.line1 - 1, c.line2, false), "\n")
         text = (text == "" and "" or text .. "\n\n") .. selected
       end
-      cb(text)
+      cb(text, c)
     end, options or {})
   end
   command("", function()
@@ -72,7 +72,13 @@ function M.setup(config)
     ui.open(nil, true)
   end)
   command("New", M.new, { nargs = "*", range = true })
-  command("Send", M.reply, { nargs = "*" })
+  command("Send", function(text, c)
+    if c.range > 0 then
+      ui.reply_selection(text, c.line1, c.line2)
+    else
+      M.reply(text)
+    end
+  end, { nargs = "*", range = true })
   command("Profile", M.profile)
   command("Refresh", M.refresh)
   command("Stop", M.stop)

@@ -473,6 +473,17 @@ function M.open(ref, include_archived)
     bind(c.buf, "deny", "d", function()
       decide(c, false)
     end)
+  else
+    -- Return to the exact conversation, even from a sidebar in another tab.
+    -- Directory names and titles are not unique across sessions.
+    local wins = fn.win_findbuf(c.buf)
+    local here = api.nvim_get_current_tabpage()
+    local win = vim.iter(wins):find(function(w)
+      return api.nvim_win_get_tabpage(w) == here
+    end)
+    if not win and wins[1] then
+      api.nvim_set_current_win(wins[1])
+    end
   end
   show(c.buf)
   draw_chat(c)
@@ -489,6 +500,10 @@ local function header(d)
     .. (d.profile and d.profile.label or "Choose harness")
     .. "  ·  "
     .. clean(d.cwd)
+  local target = d.ref and status.find(d.ref)
+  if target then
+    text = text .. "  ·  " .. target.title
+  end
   if opts.keys.submit ~= false then
     text = text .. "  ·  " .. (opts.keys.submit or "<C-s>") .. " send"
   end
@@ -594,8 +609,8 @@ function M.new(text)
     compose(nil, profile, text, cwd, tab, source)
   end)
 end
-function M.reply(text)
-  local ref = selected()
+function M.reply(text, target)
+  local ref = target or selected()
   local t = ref and status.find(ref)
   if not t then
     warn("Open a thread first")
@@ -614,6 +629,40 @@ function M.reply(text)
     end
   end
   compose(ref, profile, text, t.cwd, api.nvim_get_current_tabpage())
+end
+
+function M.reply_selection(text, first, last)
+  local name = api.nvim_buf_get_name(0)
+  local file = vim.bo.buftype == "" and name ~= "" and vim.uv.fs_realpath(name)
+  if not file then
+    warn("Select lines in a project file")
+    return
+  end
+  local target
+  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+    local buf = api.nvim_win_get_buf(win)
+    for _, c in pairs(chats) do
+      if buf == c.buf then
+        if target and target ~= c then
+          warn("Leave only the intended conversation visible in this tab")
+          return
+        end
+        target = c
+      end
+    end
+  end
+  local t = target and status.find(target.ref)
+  if not t or t.stale or t.archived then
+    warn("Open the intended conversation in this tab first")
+    return
+  end
+  local root = vim.uv.fs_realpath(t.cwd)
+  local relative = root and vim.fs.relpath(root, file)
+  if not relative then
+    warn("Selection is outside the thread's working directory")
+    return
+  end
+  M.reply(("%s:%d-%d\n%s"):format(clean(relative), first, last, text), target.ref)
 end
 function M.profile()
   local buf = api.nvim_get_current_buf()

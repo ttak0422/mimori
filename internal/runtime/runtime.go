@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -43,10 +44,12 @@ type Summary struct {
 // Only explicitly opted-in chat is written. The wire Summary never carries it.
 type storedThread struct {
 	Summary
+	CwdID      string `json:",omitempty"`
 	Transcript string `json:",omitempty"`
 }
 type session struct {
 	Summary
+	cwdID          string
 	text, recorded string
 	failedDraft    string
 	keep           bool
@@ -100,7 +103,7 @@ func load(dir, provider string) (*manager, error) {
 			s.Run = ""
 			s.Status = turn.Disconnected
 		}
-		m.threads[s.ID] = &session{Summary: s.Summary, text: s.Transcript, recorded: s.Transcript}
+		m.threads[s.ID] = &session{Summary: s.Summary, cwdID: s.CwdID, text: s.Transcript, recorded: s.Transcript}
 	}
 	return m, nil
 }
@@ -112,7 +115,7 @@ func (m *manager) save() error {
 	for _, s := range m.threads {
 		row := s.Summary
 		row.Activity = ""
-		rows = append(rows, storedThread{row, s.recorded})
+		rows = append(rows, storedThread{Summary: row, CwdID: s.cwdID, Transcript: s.recorded})
 	}
 	b, err := json.Marshal(rows)
 	if err != nil {
@@ -159,6 +162,25 @@ func (s *session) append(text string) {
 	}
 }
 
+// Follow symlinks so the identity belongs to the actual execution directory.
+// A legacy thread acquires its first identity when it is next resumed.
+func (s *session) checkDirectory() error {
+	if !filepath.IsAbs(s.Cwd) {
+		return errors.New("absolute working directory required")
+	}
+	info, err := os.Stat(s.Cwd)
+	if err != nil || !info.IsDir() {
+		return errors.New("working directory unavailable")
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	id := fmt.Sprintf("%d:%d", stat.Dev, stat.Ino)
+	if s.cwdID != "" && s.cwdID != id {
+		return errors.New("working directory changed; restore it or create a new thread")
+	}
+	s.cwdID = id
+	return nil
+}
+
 func (m *manager) handle(q Request) (out Response) {
 	m.Lock()
 	defer m.Unlock()
@@ -176,13 +198,6 @@ func (m *manager) handle(q Request) (out Response) {
 			return Response{Error: "expected a prompt of 1–65536 bytes"}
 		}
 		if s == nil {
-			if !filepath.IsAbs(q.Cwd) {
-				return Response{Error: "absolute working directory required"}
-			}
-			st, err := os.Stat(q.Cwd)
-			if err != nil || !st.IsDir() {
-				return Response{Error: "working directory unavailable"}
-			}
 			title := []rune(strings.Join(strings.Fields(q.Prompt), " "))
 			s = &session{Summary: Summary{ID: uid(), Cwd: q.Cwd, Title: string(title[:min(len(title), 72)])}}
 		} else if s.active != nil || s.Archived {
@@ -191,10 +206,8 @@ func (m *manager) handle(q Request) (out Response) {
 		if q.ID != "" && s.Native == "" {
 			return Response{Error: "no provider session to resume; create a new thread"}
 		}
-		if q.ID != "" {
-			if st, err := os.Stat(s.Cwd); err != nil || !st.IsDir() {
-				return Response{Error: "working directory unavailable"}
-			}
+		if err := s.checkDirectory(); err != nil {
+			return Response{Error: err.Error()}
 		}
 		prev := s.Summary
 		k := turn.Key{Connection: uid(), Thread: s.ID, Turn: uid()}
@@ -256,6 +269,11 @@ func (m *manager) handle(q Request) (out Response) {
 			return Response{Error: "turn has changed"}
 		}
 		r := s.active
+		if q.Op == "allow" || q.Op == "answer" {
+			if err := s.checkDirectory(); err != nil {
+				return Response{Error: err.Error()}
+			}
+		}
 		if q.Op == "stop" {
 			if err := r.state.Stop(r.key); err != nil {
 				return Response{Error: err.Error()}

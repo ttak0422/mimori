@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -75,7 +76,15 @@ func TestOneShotQuestions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &session{Summary: Summary{ID: k.Thread, Run: k.Turn}}
+	original, replacement := t.TempDir(), t.TempDir()
+	link := filepath.Join(t.TempDir(), "work")
+	if err := os.Symlink(original, link); err != nil {
+		t.Fatal(err)
+	}
+	s := &session{Summary: Summary{ID: k.Thread, Run: k.Turn, Cwd: link}}
+	if err := s.checkDirectory(); err != nil {
+		t.Fatal(err)
+	}
 	r := &run{manager: m, s: s, key: k, state: machine, pending: make(map[string]*prompt)}
 	s.active = r
 	m.threads[s.ID] = s
@@ -89,6 +98,21 @@ func TestOneShotQuestions(t *testing.T) {
 		}
 	}
 	q.Answers = map[string][]string{"q": {"A", "B"}}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(replacement, link); err != nil {
+		t.Fatal(err)
+	}
+	if r := m.handle(q); !strings.Contains(r.Error, "directory changed") {
+		t.Fatal("answered after symlink retarget", r)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(original, link); err != nil {
+		t.Fatal(err)
+	}
 	if m.handle(q).Error != "" || m.handle(q).Error == "" {
 		t.Fatal("decision must succeed exactly once")
 	}

@@ -71,7 +71,7 @@ organization policies and billing have not been verified.
 | --- | --- |
 | `:Mimori`, `:MimoriAll` | Open the list of active and recent threads, or include archived threads. |
 | `:MimoriNew [text]` | Open a draft for the current directory. A range appends the selected lines. Nothing is sent yet. |
-| `:MimoriSend [text]` | Reply to the current thread. |
+| `:MimoriSend [text]` | Draft a reply. With a line range, include the selected code from a project file. |
 | `:MimoriProfile` | Pick the profile for new threads. In a new draft it also changes that draft's target. |
 | `:MimoriStop` | Confirm interruption of the selected turn. |
 | `:MimoriStatus`, `:MimoriRefresh` | Check the selected profile and connection errors, or refresh the views. |
@@ -84,6 +84,13 @@ organization policies and billing have not been verified.
 | Draft | Ctrl-S sends in insert or normal mode. In normal mode Enter also sends, `H` selects a harness for a new thread and `q` hides the draft. Use `:bwipeout!` to discard it. |
 
 Drafts remain in this editor, one per reply target and one new draft per tab.
+A thread that is already open in another tab takes you back to that tab.
+To follow up on a piece of code, keep one conversation visible alongside
+the file in the same tab. Select lines in the file and run
+`:'<,'>MimoriSend Review this change`. The draft shows the target, relative
+path, line numbers and selected text. Nothing is sent until you submit.
+Files outside the thread's working directory are rejected.
+
 A running or archived thread rejects additional sends. An ambiguous send
 leaves the draft available for inspection. Check the thread before retrying.
 If a harness reports failure, reply to edit the last input while the daemon
@@ -135,6 +142,10 @@ Unix socket. Closing an editor leaves active turns and pending requests in
 the daemon. It exits after 30 minutes without client requests when idle.
 On reconnect, a stale turn is marked disconnected. An answer is bound to
 one thread, run and request. Mimori never replays it automatically.
+The daemon checks the device and inode of the working directory before
+resuming a thread, approving a request or answering a question. If the
+directory was moved aside and replaced, restore it or start a new thread.
+Older indexes acquire this identity on first resume.
 
 The private `threads.json` includes titles, working directories, native
 session IDs, activity timestamps, results and flags. The daemon keeps a bounded

@@ -11,9 +11,30 @@ vim.notify = function(msg)
   table.insert(notices, msg)
 end
 local choices, calls, fail = {}, {}, {}
+local project = root .. "/project"
+local other = root .. "/project-b"
+for _, dir in ipairs({ project, other }) do
+  vim.fn.mkdir(dir, "p", 448)
+  vim.fn.writefile({ "first", "second", "third" }, dir .. "/sample.txt")
+end
 local rows = {
-  alpha = { ID = "same", Native = "private-a", Cwd = "/tmp", Title = "仕事 A", Status = "completed", Transcript = "private" },
-  beta = { ID = "same", Native = "private-b", Cwd = "/tmp", Title = "仕事 B", Status = "waiting", Run = "current", Approvals = 1 },
+  alpha = {
+    ID = "same",
+    Native = "private-a",
+    Cwd = project,
+    Title = "仕事 A",
+    Status = "completed",
+    Transcript = "private",
+  },
+  beta = {
+    ID = "same",
+    Native = "private-b",
+    Cwd = other,
+    Title = "仕事 B",
+    Status = "waiting",
+    Run = "current",
+    Approvals = 1,
+  },
 }
 client.setup = function() end
 client.request = function(p, q, cb)
@@ -32,15 +53,22 @@ client.request = function(p, q, cb)
     return
   end
   assert(q.Op == "list")
-  cb({ Threads = { vim.deepcopy(r) }, ID = q.ID, Text = q.ID and "content " .. p.id or nil, Draft = q.ID
-      and r.Draft
-    or nil })
+  cb({
+    Threads = { vim.deepcopy(r) },
+    ID = q.ID,
+    Text = q.ID and "content " .. p.id or nil,
+    Draft = q.ID and r.Draft or nil,
+  })
 end
 local mappings = vim.fn.maparg("y", "n")
-local opts = { state_dir = root, interval = 100, profiles = {
-  { id = "alpha", provider = "codex" },
-  { id = "beta", provider = "claude" },
-} }
+local opts = {
+  state_dir = root,
+  interval = 100,
+  profiles = {
+    { id = "alpha", provider = "codex" },
+    { id = "beta", provider = "claude" },
+  },
+}
 mimori.setup(opts)
 mimori.setup(opts)
 assert(not pcall(mimori.setup, { state_dir = root .. "-other" }))
@@ -113,12 +141,31 @@ vim.cmd("MimoriSend draft")
 header_contains("Codex")
 key("<Esc>q")
 vim.cmd("tabnew")
+local second_tab = api.nvim_get_current_tabpage()
+local file_win = api.nvim_get_current_win()
+vim.cmd.edit(other .. "/sample.txt")
 mimori.open({ profile = "beta", id = "same" })
 assert(lines():find("content beta", 1, true))
+api.nvim_set_current_win(file_win)
+vim.cmd.edit(project .. "/sample.txt")
+vim.cmd("1,2MimoriSend review")
+assert(api.nvim_get_current_win() == file_win and notices[#notices]:find("outside"))
+vim.cmd.edit(other .. "/sample.txt")
+vim.cmd("2,3MimoriSend review")
+header_contains("仕事 B")
+assert(lines() == "sample.txt:2-3\nreview\n\nsecond\nthird", lines())
+key("<Esc>q")
 vim.cmd("MimoriNew newer")
 header_contains("Claude")
 assert(#choices == 3)
-key("<Esc>q")
+key("<Esc>")
+local draft_win = api.nvim_get_current_win()
+api.nvim_win_set_cursor(draft_win, { 1, 2 })
+mimori.open({ profile = "alpha", id = "same" })
+assert(api.nvim_get_current_tabpage() ~= second_tab and lines():find("content alpha", 1, true))
+api.nvim_set_current_tabpage(second_tab)
+assert(api.nvim_get_current_win() == draft_win and lines() == "newer" and api.nvim_win_get_cursor(0)[2] == 2)
+key("q")
 vim.cmd("tabprevious")
 vim.cmd("MimoriSend")
 header_contains("Codex")
