@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"time"
 
 	cx "github.com/ttak0422/mimori/v2/internal/codex"
@@ -28,43 +27,6 @@ func env(keys ...string) []string {
 	return out
 }
 
-// Provider request IDs are connection-local. UI actions only see fresh opaque IDs.
-type answer struct {
-	id, local string
-	allow     bool
-}
-type approvals struct {
-	pending map[string]string
-	replies chan answer
-}
-
-func (a *approvals) register(r *run, id, text string) error {
-	if _, ok := a.pending[id]; ok {
-		return errors.New("duplicate provider request")
-	}
-	local, ch := r.ask(text)
-	a.pending[id] = local
-	go func() {
-		select {
-		case ok := <-ch:
-			select {
-			case a.replies <- answer{id, local, ok}:
-			case <-r.ctx.Done():
-			}
-		case <-r.ctx.Done():
-		}
-	}()
-	return nil
-}
-func (a *approvals) live(x answer) bool {
-	id, ok := a.pending[x.id]
-	if !ok || id != x.local {
-		return false
-	}
-	delete(a.pending, x.id)
-	return true
-}
-
 func (r *run) codex(prompt string) (turn.Status, error) {
 	bin, err := exec.LookPath("codex")
 	if err != nil {
@@ -72,7 +34,13 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	p, err := cx.Start(ctx, cx.Config{Binary: bin, Dir: r.s.Cwd, Env: env("HOME", "PATH", "USER", "TMPDIR", "LANG", "CODEX_HOME", "TERM", "SHELL", "XDG_CONFIG_HOME", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")})
+	p, err := cx.Start(ctx, cx.Config{
+		Binary: bin, Dir: r.s.Cwd,
+		// Expose request_user_input in default mode without changing config.toml.
+		Overrides: []string{"features.default_mode_request_user_input=true"},
+		Env: env("HOME", "PATH", "USER", "TMPDIR", "LANG", "CODEX_HOME", "TERM", "SHELL",
+			"XDG_CONFIG_HOME", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY"),
+	})
 	if err != nil {
 		return turn.Failed, err
 	}
@@ -95,7 +63,10 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 	send := func(id, method string, params fields) error {
 		return p.Send(cx.Frame{ID: raw(id), Method: method, Params: raw(params)})
 	}
-	if err := send("init", "initialize", fields{"clientInfo": fields{"name": "mimori", "version": "2"}}); err != nil {
+	if err := send("init", "initialize", fields{
+		"capabilities": fields{"experimentalApi": true},
+		"clientInfo":   fields{"name": "mimori", "version": "2"},
+	}); err != nil {
 		return turn.Failed, err
 	}
 	deadline := time.NewTimer(45 * time.Second)
@@ -126,11 +97,7 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 			if !a.live(x) {
 				continue
 			}
-			decision := "decline"
-			if x.allow && !stopping {
-				decision = "accept"
-			}
-			if err := p.Send(cx.Frame{ID: json.RawMessage(x.id), Result: raw(fields{"decision": decision})}); err != nil {
+			if err := p.Send(cx.Frame{ID: json.RawMessage(x.id), Result: raw(x.codexResult(stopping))}); err != nil {
 				return turn.Disconnected, err
 			}
 		case f, ok := <-frames:
@@ -212,12 +179,21 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 				return turn.Disconnected, err
 			}
 			if f.ID != nil {
-				if !stopping && native != "" && e.ThreadID == native && tid != "" && e.TurnID == tid && (f.Method == "item/commandExecution/requestApproval" || f.Method == "item/fileChange/requestApproval") {
+				valid := !stopping && native != "" && e.ThreadID == native && tid != "" && e.TurnID == tid
+				switch {
+				case valid && (f.Method == "item/commandExecution/requestApproval" || f.Method == "item/fileChange/requestApproval"):
 					var params any
 					json.Unmarshal(f.Params, &params)
 					b, _ := json.MarshalIndent(params, "", "  ")
-					err = a.register(r, string(f.ID), f.Method+"\n"+string(b))
-				} else {
+					err = a.register(r, string(f.ID), f.Method+"\n"+string(b), nil)
+				case valid && f.Method == "item/tool/requestUserInput":
+					qs, parseErr := codexQuestions(f.Params)
+					if parseErr != nil {
+						err = p.Send(cx.Frame{ID: f.ID, Error: raw(fields{"code": -32602, "message": parseErr.Error()})})
+					} else {
+						err = a.register(r, string(f.ID), "Codex asks", qs)
+					}
+				default:
 					err = p.Send(cx.Frame{ID: f.ID, Error: raw(fields{"code": -32601, "message": "unsupported or stale request"})})
 					r.write("\n[Request not supported: " + f.Method + "]\n")
 				}
@@ -230,9 +206,7 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 				continue
 			}
 			if f.Method == "serverRequest/resolved" {
-				id := string(e.RequestID)
-				r.expire(a.pending[id])
-				delete(a.pending, id)
+				a.expire(r, string(e.RequestID))
 				continue
 			}
 			if e.TurnID != "" && e.TurnID != tid {
@@ -275,16 +249,21 @@ func (r *run) codex(prompt string) (turn.Status, error) {
 var node, bridge string
 
 func (r *run) claude(prompt string) (turn.Status, error) {
-	model := os.Getenv("MIMORI_BEDROCK_MODEL")
-	if node == "" || model == "" || os.Getenv("AWS_REGION") == "" {
-		return turn.Failed, errors.New("business runtime needs MIMORI_BEDROCK_MODEL and AWS_REGION")
+	if node == "" || bridge == "" {
+		return turn.Failed, errors.New("Claude support is unavailable in this build")
+	}
+	environment, cli, model, err := r.claudeEnvironment()
+	if err != nil {
+		if r.ctx.Err() != nil {
+			return turn.Interrupted, nil
+		}
+		return turn.Failed, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, node, bridge)
 	cmd.Dir = r.s.Cwd
-	cmd.Env = env("PATH", "HOME", "AWS_REGION", "AWS_PROFILE", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_EC2_METADATA_DISABLED", "AWS_MAX_ATTEMPTS", "AWS_ENDPOINT_URL_BEDROCK", "ANTHROPIC_BEDROCK_BASE_URL", "CLAUDE_CODE_MAX_RETRIES")
-	cmd.Env = append(cmd.Env, "CLAUDE_CONFIG_DIR="+strings.TrimSuffix(r.file, "threads.json")+"claude")
+	cmd.Env = environment
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return turn.Failed, err
@@ -298,10 +277,15 @@ func (r *run) claude(prompt string) (turn.Status, error) {
 	}
 	defer func() { in.Close(); cancel(); cmd.Wait() }()
 	send := json.NewEncoder(in).Encode
-	if err = send(fields{"model": model, "prompt": prompt, "resume": r.s.Native}); err != nil {
+	if err = send(fields{
+		"provider": r.provider, "cli": cli, "model": model, "prompt": prompt, "resume": r.s.Native,
+	}); err != nil {
 		return turn.Disconnected, err
 	}
-	type event struct{ Kind, ID, Text, Status string }
+	type event struct {
+		Kind, ID, Text, Status string
+		Questions              []Question
+	}
 	events := make(chan event)
 	go func() {
 		defer close(events)
@@ -332,7 +316,11 @@ func (r *run) claude(prompt string) (turn.Status, error) {
 			err = send(fields{"stop": true})
 		case x := <-a.replies:
 			if a.live(x) {
-				err = send(fields{"id": x.id, "allow": x.allow && stop != nil})
+				reply := fields{"id": x.id, "allow": x.allow && stop != nil}
+				if x.question && stop != nil {
+					reply["answers"] = x.values
+				}
+				err = send(reply)
 			}
 		case e, ok := <-events:
 			if !ok {
@@ -348,10 +336,14 @@ func (r *run) claude(prompt string) (turn.Status, error) {
 			case "text":
 				r.write(e.Text)
 			case "approval":
-				err = a.register(r, e.ID, e.Text)
+				err = a.register(r, e.ID, e.Text, nil)
+			case "question":
+				if len(e.Questions) == 0 {
+					return turn.Disconnected, errors.New("missing Claude questions")
+				}
+				err = a.register(r, e.ID, e.Text, e.Questions)
 			case "expired":
-				r.expire(a.pending[e.ID])
-				delete(a.pending, e.ID)
+				a.expire(r, e.ID)
 			case "end":
 				if e.ID != "" {
 					if err := r.sessionID(e.ID); err != nil {

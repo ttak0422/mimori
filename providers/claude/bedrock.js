@@ -22,7 +22,20 @@ const allowed = new Set([
   "ANTHROPIC_BEDROCK_BASE_URL",
 ]);
 
-function environment(env) {
+function environment(provider, env) {
+  if (provider === "claude") {
+    for (const key of Object.keys(env)) {
+      if (!["PATH", "HOME", "CLAUDE_CONFIG_DIR"].includes(key))
+        throw new Error("Unexpected personal Claude environment key");
+    }
+    if (
+      !isAbsolute(env.HOME) ||
+      (env.CLAUDE_CONFIG_DIR && !isAbsolute(env.CLAUDE_CONFIG_DIR))
+    )
+      throw new Error("Expected absolute Claude home and configuration paths");
+    return { ...env, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
+  }
+  if (provider !== "bedrock") throw new Error("Unknown Claude provider");
   for (const key of Object.keys(env)) {
     if (!allowed.has(key))
       throw new Error("Unexpected provider environment key");
@@ -46,10 +59,23 @@ function environment(env) {
 // A Query is owned by one daemon turn. The caller drains messages() and
 // closes the handle on shutdown. An interrupt acknowledgement alone does
 // not establish a final status.
-export function start({ cwd, env, model, prompt, resume, tools, decide }) {
+export function start({
+  cwd,
+  env,
+  model,
+  prompt,
+  resume,
+  tools,
+  decide,
+  ask,
+  provider = "bedrock",
+  cli,
+}) {
   if (
     !isAbsolute(cwd) ||
-    !model?.trim() ||
+    (provider === "bedrock"
+      ? !model?.trim() || cli
+      : !cli || !isAbsolute(cli)) ||
     !prompt?.trim() ||
     !Array.isArray(tools)
   ) {
@@ -61,8 +87,11 @@ export function start({ cwd, env, model, prompt, resume, tools, decide }) {
     prompt,
     options: {
       cwd,
-      env: environment(env),
-      model,
+      env: environment(provider, env),
+      ...(provider === "bedrock"
+        ? { model }
+        : { pathToClaudeCodeExecutable: cli }),
+      includePartialMessages: true,
       resume,
       tools,
       settingSources: [],
@@ -70,10 +99,21 @@ export function start({ cwd, env, model, prompt, resume, tools, decide }) {
       permissionMode: "default",
       canUseTool: async (name, input, context) => {
         const deny = { behavior: "deny", message: "No active approval" };
-        if (closed || stopping || !decide || context.signal.aborted)
-          return deny;
+        if (closed || stopping || context.signal.aborted) return deny;
         try {
-          const approved = await decide(
+          if (name === "AskUserQuestion") {
+            const answers = await ask?.(
+              structuredClone(input.questions),
+              context.signal,
+            );
+            if (!answers || closed || stopping || context.signal.aborted)
+              return deny;
+            return {
+              behavior: "allow",
+              updatedInput: { questions: input.questions, answers },
+            };
+          }
+          const approved = await decide?.(
             name,
             structuredClone(input),
             context.signal,
