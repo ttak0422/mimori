@@ -10,7 +10,12 @@ local function pump(s)
   end
   local job = table.remove(s.queue, 1)
   s.active = job
-  local ok, sent = pcall(fn["goda#notify"], "mimori", "request", job.ticket, vim.json.encode(job.request))
+  local req, ok, sent = job.request
+  if req.Op == "work" then
+    ok, sent = pcall(fn["goda#notify"], "mimori", "list", req.Dir, req.Project, job.ticket)
+  else
+    ok, sent = pcall(fn["goda#notify"], "mimori", "request", job.ticket, vim.json.encode(req))
+  end
   if not ok or sent == 0 then
     M.result(job.ticket, { Error = ok and "Goda unavailable" or tostring(sent) })
     return
@@ -20,7 +25,9 @@ local function pump(s)
       7500,
       0,
       vim.schedule_wrap(function()
-        M.result(job.ticket, { Error = "Request timed out. Refresh and check the thread before retrying." })
+        local msg = req.Op == "work" and "Work list timed out."
+          or "Request timed out. Refresh and check the thread before retrying."
+        M.result(job.ticket, { Error = msg })
       end)
     )
   end
@@ -46,10 +53,8 @@ function M.result(ticket, response)
   pump(s)
 end
 
-function M.request(profile, req, done, join)
+local function enqueue(req, done, key, join)
   local s = assert(state, "Mimori is not configured")
-  req.Provider, req.Dir = profile.provider, profile.dir
-  local key = req.Op == "list" and (profile.id .. "/" .. (req.ID or "")) or nil
   if key and s.reads[key] then
     if join then
       table.insert(s.reads[key].callbacks, done)
@@ -65,6 +70,24 @@ function M.request(profile, req, done, join)
   pump(s)
 end
 
+function M.request(profile, req, done, join)
+  req.Provider, req.Dir = profile.provider, profile.dir
+  local key = req.Op == "list" and (profile.id .. "/" .. (req.ID or "")) or nil
+  enqueue(req, done, key, join)
+end
+
+function M.list_work(dir, project, done)
+  enqueue({ Op = "work", Dir = dir, Project = project }, function(r)
+    if (r.Error or "") ~= "" then
+      done(nil, r.Error)
+    elseif not vim.islist(r.Items) then
+      done(nil, "Invalid work list")
+    else
+      done(r.Items)
+    end
+  end)
+end
+
 function M.close()
   if not state then
     return
@@ -78,6 +101,9 @@ function M.setup(opts)
   vim.cmd([[
     function! MimoriResult(ticket, json) abort
       call luaeval("require('mimori.client').result(_A[1],vim.json.decode(_A[2],{luanil={object=true,array=true}}))", [a:ticket, a:json])
+    endfunction
+    function! MimoriWorkResult(ticket, items, error) abort
+      call luaeval("require('mimori.client').result(_A[1],{Items=_A[2],Error=_A[3]})", [a:ticket, a:items, a:error])
     endfunction
   ]])
   fn["goda#register"]("mimori", opts.binary)

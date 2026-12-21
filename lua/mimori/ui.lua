@@ -1,10 +1,11 @@
 -- Presentation belongs to Mimori. Each window shows a normal, independently
 -- hideable buffer. A late RPC must never move the user out of another window.
 local api, fn = vim.api, vim.fn
+local client = require("mimori.client")
 local profiles = require("mimori.profiles")
 local status = require("mimori.status")
 local M = {}
-local opts, list, all, release, group
+local opts, list, all, release, group, work
 local chats, drafts = {}, {}
 local ns = api.nvim_create_namespace("mimori")
 local function warn(msg)
@@ -51,7 +52,7 @@ local function show(buf, input)
   end
   if win then
     api.nvim_set_current_win(win)
-  elseif (vim.bo.filetype == "mimori-list" or vim.bo.filetype == "mimori") and not input then
+  elseif vim.tbl_contains({ "mimori-list", "mimori", "mimori-work" }, vim.bo.filetype) and not input then
     win = api.nvim_get_current_win()
     api.nvim_win_set_buf(win, buf)
   else
@@ -81,6 +82,8 @@ local function show(buf, input)
       .. hint("pin", "p", "pin")
       .. hint("archive", "a", "archive")
       .. hint("toggle_archived", "A", "all")
+  elseif vim.bo[buf].filetype == "mimori-work" then
+    title = "Mimori · Work" .. hint("refresh", "r", "refresh") .. hint("close", "q", "close")
   elseif not input then
     title = "Mimori"
       .. hint("reply", "i", "reply")
@@ -145,6 +148,80 @@ local function add_text(lines, text)
   for _, line in ipairs(vim.split(text, "\n", { plain = true })) do
     table.insert(lines, (line:gsub("[%z\1-\8\11-\31\127]", " ")))
   end
+end
+
+function M.list_work(project, done)
+  client.list_work(profiles.root, project or "", done)
+end
+
+function M.refresh()
+  if work and work.buf == api.nvim_get_current_buf() then
+    M.work(work.project)
+  else
+    status.refresh()
+  end
+end
+
+local function draw_work(view, err)
+  local lines = { view.project == "" and "All projects" or clean(view.project) }
+  local marks = { [1] = "MimoriRole" }
+  local function line(text, hl)
+    table.insert(lines, clean(text))
+    marks[#lines] = hl
+  end
+  if err then
+    line((view.items and "Refresh failed · " or "") .. err, "MimoriError")
+  elseif not view.items then
+    line("Loading…", "MimoriMuted")
+  elseif #view.items == 0 then
+    line("No work", "MimoriMuted")
+  end
+  local colors = { active = "MimoriRunning", blocked = "MimoriWaiting", completed = "MimoriDone" }
+  for _, w in ipairs(view.items or {}) do
+    line("")
+    line(w.status .. "  ·  " .. w.project .. "  ·  " .. w.title, colors[w.status])
+    line("  ID  " .. w.id, "MimoriMuted")
+    for _, task in ipairs(w.tasks) do
+      line(("  [%s] %s  %s"):format(task.done and "x" or " ", task.id, task.title))
+    end
+    for _, session in ipairs(w.sessions) do
+      line("  " .. session.provider .. "  ·  " .. session.id, "MimoriMuted")
+    end
+    for _, activity in ipairs(w.recent) do
+      line("  " .. activity.kind .. "  ·  " .. activity.text, "MimoriMuted")
+    end
+  end
+  render(view.buf, lines, marks)
+end
+
+function M.work(project)
+  project = project or ""
+  if not work or not valid(work.buf) then
+    work = { buf = buffer("work", "mimori-work") }
+    vim.bo[work.buf].bufhidden = "wipe"
+    bind(work.buf, "close", "q", hide)
+    bind(work.buf, "refresh", "r", M.refresh)
+    api.nvim_create_autocmd("BufWipeout", {
+      buffer = work.buf,
+      once = true,
+      callback = function()
+        work = nil
+      end,
+    })
+  end
+  -- Each filter or refresh owns its reply, even when two requests use the
+  -- same project. Keep the last successful snapshot only for that filter.
+  local view = { buf = work.buf, project = project, items = work.project == project and work.items or nil }
+  work = view
+  show(view.buf)
+  draw_work(view)
+  M.list_work(project, function(items, err)
+    if work ~= view or not visible(view.buf) then
+      return
+    end
+    view.items = items or view.items
+    draw_work(view, err)
+  end)
 end
 
 local function draw_chat(c)

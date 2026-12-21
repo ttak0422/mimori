@@ -87,6 +87,47 @@ local function change_harness(cancel)
   )
 end
 
+-- Read the CLI's private database via the packaged Goda host. No harness
+-- should be selected, even on the first use of an empty state directory.
+if env.MIMORI_TEST_CLI and step == "start" then
+  local function work(...)
+    local cmd = { env.MIMORI_TEST_CLI, "work", ... }
+    local result = vim.system(cmd, { text = true }):wait(5000)
+    assert(result.code == 0, result.stderr)
+    return vim.json.decode(result.stdout)
+  end
+  vim.cmd("MimoriWork")
+  await("empty work list", function()
+    return vim.bo.filetype == "mimori-work" and text():find("No work", 1, true)
+  end)
+  assert(not vim.uv.fs_stat(env.MIMORI_STATE_DIR))
+  local w = work("start", "--project", "editor", "--text", "進捗", "--token", "start")
+  work("add", "--id", w.id, "--text", "check the sidebar")
+  work("start", "--project", "other", "--text", "filtered out")
+  vim.cmd("MimoriWork editor")
+  await("project work", function()
+    return text():find(w.id, 1, true) and text():find("[ ] 1", 1, true)
+  end)
+  assert(text():find("進捗", 1, true) and not text():find("filtered out", 1, true))
+  work("done", "--id", w.id, "--task", "1")
+  vim.fn.feedkeys("r", "xt")
+  await("updated work", function()
+    return text():find("[x] 1", 1, true)
+  end)
+  vim.fn.feedkeys("q", "xt")
+  assert(choices == 0 and #vim.fn.readdir(env.MIMORI_STATE_DIR) == 1)
+elseif env.MIMORI_TEST_CLI and step == "approve" then
+  -- This editor reaches the same data through the state directory alias.
+  local result
+  mimori.list_work("editor", function(items, err)
+    result = items or err
+  end)
+  await("reopened work", function()
+    return result ~= nil
+  end)
+  assert(#result == 1 and result[1].tasks[1].done and result[1].title == "進捗", vim.inspect(result))
+end
+
 local saved = env.HOME .. "/thread-id"
 if step == "start" then
   submit("MimoriNew first")

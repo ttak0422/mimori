@@ -13,32 +13,15 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
-)
 
-func private(dir string, create bool) error {
-	if !filepath.IsAbs(dir) {
-		return errors.New("absolute state path required")
-	}
-	if create {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
-		}
-	}
-	st, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if !st.IsDir() || st.Mode().Perm()&0077 != 0 || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
-		return fmt.Errorf("expected private directory (0700): %s", dir)
-	}
-	return nil
-}
+	"github.com/ttak0422/mimori/v2/internal/state"
+)
 
 func endpoint(dir, provider string, create bool) (stateDir, socketPath string, err error) {
 	if provider != "codex" && provider != "claude-code" && provider != "bedrock" && provider != "claude" {
 		return "", "", errors.New("unknown provider")
 	}
-	if err := private(dir, create); err != nil {
+	if err := state.PrivateDir(dir, create); err != nil {
 		return dir, "", err
 	}
 	// The lock and socket must agree even if editors spell the same state
@@ -49,7 +32,7 @@ func endpoint(dir, provider string, create bool) (stateDir, socketPath string, e
 	}
 	// Darwin limits the sockaddr path to 104 bytes.
 	root := fmt.Sprintf("/tmp/mimori-%d-%x", os.Getuid(), sha256.Sum256([]byte(real)))
-	if err := private(root, create); err != nil {
+	if err := state.PrivateDir(root, create); err != nil {
 		return real, "", err
 	}
 	return real, filepath.Join(root, "run.sock"), nil

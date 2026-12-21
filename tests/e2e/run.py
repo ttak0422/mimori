@@ -66,6 +66,8 @@ def check(home, args):
                    MIMORI_STATE_DIR=home / ("alias" if step == "approve" else "state"),
                    MIMORI_TEST_CLAUDE="1" if args.with_claude else "0",
                    MIMORI_TEST_GODA=args.goda.resolve(), MIMORI_TEST_PLUGIN=args.plugin.resolve())
+        if args.work_cli:
+            env["MIMORI_TEST_CLI"] = args.work_cli.resolve()
         subprocess.run([nvim, "--headless", "-u", "NONE", "-i", "NONE", "-n",
                         "-l", here / "editor.lua"], env=env, cwd=home / "project",
                        check=True, timeout=30)
@@ -98,6 +100,7 @@ if __name__ == "__main__":
     parser.add_argument("goda", type=Path, help="goda.vim runtime path")
     parser.add_argument("plugin", type=Path, nargs="?", default=here.parents[1])
     parser.add_argument("--with-claude", action="store_true", help="exercise a host built with the Claude SDK")
+    parser.add_argument("--work-cli", type=Path, help="test work snapshots with this mimori executable")
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp).resolve(), parser.parse_args())
     print("Goda harness selection, approval, reconnect, question, process reuse, history, resume and interrupt passed")

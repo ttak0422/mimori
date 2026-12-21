@@ -7,6 +7,7 @@ local status = require("mimori.status")
 local ui = require("mimori.ui")
 M.open, M.new, M.reply, M.profile, M.stop, M.refresh =
   ui.open, ui.new, ui.reply, ui.profile, ui.stop, status.refresh
+M.list_work = ui.list_work
 local function highlights()
   for name, link in pairs({
     Running = "DiagnosticInfo",
@@ -70,6 +71,7 @@ function M.setup(config)
   command("All", function()
     ui.open(nil, true)
   end)
+  command("Work", ui.work, { nargs = "?" })
   command("New", M.new, { nargs = "*", range = true })
   command("Send", function(text, c)
     if c.range > 0 then
@@ -79,7 +81,7 @@ function M.setup(config)
     end
   end, { nargs = "*", range = true })
   command("Profile", M.profile)
-  command("Refresh", M.refresh)
+  command("Refresh", ui.refresh)
   command("Stop", M.stop)
   command("Status", function()
     local remaining = #profiles.all

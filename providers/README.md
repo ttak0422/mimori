@@ -68,7 +68,9 @@ to another connection.
 
 ## Verification
 
-Run these commands from the repository root. The tests use local endpoints
+Run `sh scripts/provider-probes/run.sh` from the repository root for
+[both suites](../scripts/provider-probes/README.md) with a temporary npm
+install, or run either command below. The tests use local endpoints
 and temporary homes. They do not verify live accounts, billing or organization
 policies.
 

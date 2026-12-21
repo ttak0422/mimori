@@ -37,7 +37,7 @@ local rows = {
     Approvals = 1,
   },
 }
-client.setup = function() end
+vim.fn["goda#register"] = function() end
 client.request = function(p, q, cb)
   table.insert(calls, { p.id, q })
   local r = rows[p.id]
@@ -123,6 +123,53 @@ local function header_contains(label)
     vim.inspect(vim.b.mimori_header)
   )
 end
+
+-- Exercise the work queue and real Vimscript callback without a harness.
+local requests, before_work = {}, #calls
+vim.fn["goda#notify"] = function(name, method, dir, project_name, ticket)
+  assert(name == "mimori" and method == "list" and dir == root)
+  table.insert(requests, { project = project_name, ticket = ticket })
+  return 1
+end
+local work = {
+  id = "work-id",
+  project = "editor",
+  title = "進捗",
+  status = "blocked",
+  tasks = { { id = "1", title = "tests", done = true }, { id = "2", title = "review", done = false } },
+  sessions = { { provider = "codex", id = "session-id" } },
+  recent = { { kind = "report", text = "Tested" } },
+}
+vim.cmd("MimoriWork")
+vim.cmd("MimoriWork editor")
+assert(#requests == 1 and requests[1].project == "")
+vim.fn.MimoriWorkResult(requests[1].ticket, {}, "")
+assert(requests[2].project == "editor" and lines():find("Loading"))
+vim.fn.MimoriWorkResult(requests[2].ticket, { work }, "")
+assert(vim.bo.filetype == "mimori-work" and not vim.bo.modifiable and not vim.bo.swapfile)
+for _, word in ipairs({ "blocked", "editor", "進捗", "work-id", "[x] 1", "[ ] 2", "session-id", "Tested" }) do
+  assert(lines():find(word, 1, true), lines())
+end
+key("r")
+vim.fn.MimoriWorkResult(requests[3].ticket, {}, "database locked")
+assert(lines():find("database locked") and lines():find("進捗"))
+vim.cmd("MimoriRefresh")
+assert(requests[4].project == "editor")
+key("q")
+vim.cmd("MimoriWork other")
+vim.fn.MimoriWorkResult(requests[4].ticket, { work }, "")
+assert(not lines():find("進捗"))
+vim.fn.MimoriWorkResult(requests[5].ticket, {}, "")
+assert(lines():find("No work"))
+key("q")
+local failure
+mimori.list_work(nil, function(items, err)
+  assert(not items)
+  failure = err
+end)
+vim.fn.MimoriWorkResult(requests[6].ticket, {}, "unavailable")
+assert(failure == "unavailable" and #calls == before_work and #choices == 0)
+
 vim.cmd("MimoriNew unpublished")
 header_contains("Choose harness")
 assert(vim.fn.filereadable(root .. "/default-profile") == 0)

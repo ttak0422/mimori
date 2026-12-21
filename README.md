@@ -79,6 +79,7 @@ for configuration, permissions and compatibility with earlier v2 threads.
 | Command | Action |
 | --- | --- |
 | `:Mimori`, `:MimoriAll` | Open the list of active and recent threads, or include archived threads. |
+| `:MimoriWork [project]` | View work recorded by the CLI across threads, optionally filtered by project. |
 | `:MimoriNew [text]` | Open a draft for the current directory. A range appends the selected lines. Nothing is sent yet. |
 | `:MimoriSend [text]` | Draft a reply. With a line range, include the selected code from a project file. |
 | `:MimoriProfile` | Pick the profile for new threads. In a new draft it also changes that draft's target. |
@@ -114,6 +115,55 @@ Set `split` to `below`, `above`, `left` or `right`. Change local keys with
 The default highlight links are `MimoriRunning`, `MimoriWaiting`, `MimoriDone`,
 `MimoriError`, `MimoriMuted` and `MimoriRole`. Restart Neovim to change the
 configured state directory or bindings.
+
+## Recording work
+
+Use the packaged `mimori work` CLI to track a project across threads. Work
+changes only when you explicitly record an action. Closing an editor,
+finishing a turn or archiving a thread leaves the record in place.
+
+Use the same absolute, private directory as the editor's `state_dir`. For
+the setup above, run these commands from the checkout with `jq` on PATH.
+
+```sh
+export MIMORI_STATE_DIR="$HOME/.local/state/mimori-v2/personal"
+export PATH="$PWD/result-mimori/bin:$PATH"
+id=$(mimori work start --project editor --text 'Review the sidebar' | jq -r .id)
+task=$(mimori work add --id "$id" --text 'Check the filter' | jq -r '.tasks[-1].id')
+mimori work report --id "$id" --text 'Confirmed the project filter'
+mimori work block --id "$id" --text 'Waiting for review'
+mimori work resume --id "$id"
+mimori work done --id "$id" --task "$task"
+mimori work complete --id "$id"
+mimori work list --project editor
+mimori work history --id "$id"
+```
+
+All commands return JSON. Use `mimori work link --id "$id" --provider codex
+--session "$session"` to record a known session reference on active work.
+Mimori stores the pair as supplied without contacting the provider. Complete
+all tasks before marking work complete. Use `resume` to edit completed work.
+History is chronological. For a safe retry, supply a unique `--token` on
+the first write and repeat the same command with that token. An identical
+retry returns the latest summary. Reusing the token for another change fails.
+
+In Neovim, run `:MimoriWork editor` for the example above or `:MimoriWork`
+for all projects. The view shows up to 20 items with their tasks, session
+links and five latest activities. Blocked work comes first, followed by
+active and completed work, newest change first in each group. Use `r` or
+`:MimoriRefresh` to refresh and `q` to close. The CLI lists all matches.
+For a custom view, `require("mimori").list_work(project, callback)` calls
+`callback(items, nil)` or `callback(nil, error)` asynchronously. Pass `nil`
+for all projects. Reading the list never starts a harness or creates a database.
+
+The CLI resolves `--state-dir` first, then `MIMORI_STATE_DIR`, then
+`${XDG_STATE_HOME:-$HOME/.local/state}/${NVIM_APPNAME:-nvim}/mimori-v2`.
+Set the directory explicitly if a wrapper changes the editor's app name.
+The first `start` creates `work.db` in the private directory (0700). Work,
+including activity text and retry tokens, is stored in plaintext even with
+`history = false`. Keep credentials and transcripts out of it. Titles and
+reports must be single lines of at most 1024 bytes. No v1 data is imported
+automatically.
 
 ## Status API
 
@@ -176,7 +226,7 @@ and leaves its history intact.
 Run `nix flake check` on a supported host. The editor tests use a temporary
 home, the packaged Goda host and a simulated Codex server across three editor
 processes. They cover approvals, questions, reconnection, pinning, archiving,
-history, process reuse, resume and interruption. Run `go test -race ./...`
-for the daemon.
+history, process reuse, resume, interruption and work updates from the CLI.
+Run `go test -race ./...` for the CLI, storage and daemon.
 The [Codex and Claude Code tests](providers/README.md#verification) use
 local fixtures and require no paid model requests.
