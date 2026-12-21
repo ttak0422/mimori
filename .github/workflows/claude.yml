@@ -1,0 +1,22 @@
+name: Claude SDK
+on:
+  pull_request:
+    paths:
+      - 'providers/claude/**'
+      - '.github/workflows/claude.yml'
+permissions:
+  contents: read
+jobs:
+  bedrock-fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: providers/claude
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: npm test
