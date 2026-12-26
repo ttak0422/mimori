@@ -60,7 +60,7 @@ func TestSteerReceipts(t *testing.T) {
 			}
 			m.turns.Wait()
 			s := m.threads[q.ID]
-			if s.Result != q.Run || strings.Contains(s.recorded, q.Prompt) || !strings.Contains(s.recorded, "stay running") {
+			if s.Result != q.Run || strings.Contains(s.recorded.String(), q.Prompt) || !strings.Contains(s.recorded.String(), "stay running") {
 				t.Fatal("steer started another turn or ignored history opt-out", s)
 			}
 			if res := m.handle(q); res.Error == "" {
@@ -125,7 +125,7 @@ func TestSteerQueuedReservation(t *testing.T) {
 	r.acknowledgeSteer(p.id, nil)
 	r.acknowledgeSteer(p.id, nil)
 	res = <-done
-	if len(res.Queue) != 0 || res.Error != "" || strings.Count(r.s.recorded, "pending") != 1 {
+	if len(res.Queue) != 0 || res.Error != "" || strings.Count(r.s.recorded.String(), "pending") != 1 {
 		t.Fatal(res)
 	}
 	if res := r.handle(q); res.Error == "" {

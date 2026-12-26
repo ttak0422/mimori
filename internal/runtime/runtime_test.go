@@ -96,7 +96,7 @@ done
 		t.Fatal(err)
 	}
 	t.Cleanup(m.close)
-	if m.threads[req.ID].text != "" || m.threads[req.ID].Native != "native" {
+	if m.threads[req.ID].text.String() != "" || m.threads[req.ID].Native != "native" {
 		t.Fatal("bad restore")
 	}
 	req.Prompt = "again"

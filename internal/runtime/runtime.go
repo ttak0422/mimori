@@ -68,7 +68,7 @@ type storedThread struct {
 type session struct {
 	Summary
 	cwdID          string
-	text, recorded string
+	text, recorded transcript
 	failedDraft    string
 	queue          []QueuedPrompt
 	keep           bool
@@ -156,7 +156,10 @@ func load(dir, provider string) (*manager, error) {
 			s.Run = ""
 			s.Status = turn.Disconnected
 		}
-		m.threads[s.ID] = &session{Summary: s.Summary, cwdID: s.CwdID, text: s.Transcript, recorded: s.Transcript, codexPlan: s.Plan}
+		m.threads[s.ID] = &session{
+			Summary: s.Summary, cwdID: s.CwdID, codexPlan: s.Plan,
+			text: transcript{restored: s.Transcript}, recorded: transcript{restored: s.Transcript},
+		}
 	}
 	return m, nil
 }
@@ -168,7 +171,7 @@ func (m *manager) save() error {
 	for _, s := range m.threads {
 		row := s.Summary
 		row.Activity = ""
-		rows = append(rows, storedThread{Summary: row, CwdID: s.cwdID, Transcript: s.recorded})
+		rows = append(rows, storedThread{Summary: row, CwdID: s.cwdID, Transcript: s.recorded.String()})
 	}
 	b, err := json.Marshal(rows)
 	if err != nil {
@@ -197,24 +200,14 @@ func (m *manager) checkpoint() {
 		m.warning = err.Error()
 	}
 }
-func bounded(text string) string {
-	if len(text) <= 128<<10 {
-		return text
-	}
-	text = text[len(text)-(96<<10):]
-	for len(text) > 0 && !utf8.RuneStart(text[0]) {
-		text = text[1:]
-	}
-	return "…\n" + text
-}
 
 func (s *session) append(text string) {
 	s.appendText(text, s.keep)
 }
 func (s *session) appendText(text string, record bool) {
-	s.text = bounded(s.text + text)
+	s.text.append(text)
 	if record {
-		s.recorded = bounded(s.recorded + text)
+		s.recorded.append(text)
 	}
 }
 
@@ -444,7 +437,7 @@ func (m *manager) handle(q Request) (out Response) {
 	})
 	if s != nil {
 		out.ID = s.ID
-		out.Text = s.text
+		out.Text = s.text.String()
 		out.Draft = s.failedDraft
 		out.Queue = slices.Clone(s.queue)
 		if s.active != nil {
