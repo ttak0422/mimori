@@ -76,18 +76,21 @@ function M.truncate(s, width)
   if fn.strdisplaywidth(s) <= width then
     return s
   end
-  if width <= 1 then
-    return width == 1 and "…" or ""
+  if width < fn.strdisplaywidth("…") then
+    return ""
   end
-  local result = ""
-  for i = 0, fn.strchars(s) - 1 do
-    local v = result .. fn.strcharpart(s, i, 1)
-    if fn.strdisplaywidth(v .. "…") > width then
-      break
+  -- Measure whole prefixes so tabs and wide characters keep their screen
+  -- widths. Treat combining characters as part of the preceding character.
+  local lo, hi = 0, fn.strchars(s, 1)
+  while hi - lo > 1 do
+    local mid = math.floor((lo + hi) / 2)
+    if fn.strdisplaywidth(fn.strcharpart(s, 0, mid, 1) .. "…") <= width then
+      lo = mid
+    else
+      hi = mid
     end
-    result = v
   end
-  return result .. "…"
+  return fn.strcharpart(s, 0, lo, 1) .. "…"
 end
 
 function M.rows(snapshot, options)
