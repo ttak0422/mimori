@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	cx "github.com/ttak0422/mimori/v2/internal/codex"
@@ -43,6 +44,43 @@ func (r *run) watchInterrupt(transport context.Context, forceClose func()) func(
 	})
 }
 
+// The native collaboration mode and sandbox both persist on a warm thread.
+// Ordinary turns need no overrides until the first turn leaving Plan mode.
+func (s *session) codexMode(args fields) error {
+	if !s.Plan && !s.codexPlan {
+		return nil
+	}
+	model := s.Model
+	if model == "" {
+		// Use the CLI's configured model, never a one-off reroute.
+		model = s.codexModel
+	}
+	if !validModel(model) {
+		return errors.New("Codex did not report a model for the mode switch; choose one with /model")
+	}
+	// A null collaboration effort clears the CLI's configured effort.
+	effort := args["effort"]
+	if effort == nil && s.codexEffort != "" {
+		effort = s.codexEffort
+	}
+	mode := "default"
+	if s.Plan {
+		mode = "plan"
+		args["approvalPolicy"] = "never"
+		args["sandboxPolicy"] = fields{"type": "readOnly", "networkAccess": false}
+	} else {
+		args["approvalPolicy"] = "on-request"
+		args["sandboxPolicy"] = fields{
+			"type": "workspaceWrite", "writableRoots": []string{}, "networkAccess": false,
+			"excludeTmpdirEnvVar": false, "excludeSlashTmp": false,
+		}
+	}
+	args["collaborationMode"] = fields{"mode": mode, "settings": fields{
+		"model": model, "reasoning_effort": effort, "developer_instructions": nil,
+	}}
+	return nil
+}
+
 func (r *run) codex(prompt string) (status turn.Status, err error) {
 	if r.ctx.Err() != nil {
 		return turn.Interrupted, nil
@@ -65,8 +103,25 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 	case <-c.ready:
 	}
 	var native, tid string
+	withModel := func(args fields) fields {
+		if r.s.Model != "" {
+			args["model"] = r.s.Model
+		}
+		return args
+	}
 	startTurn := func() error {
-		return c.request("turn", "turn/start", fields{"threadId": native, "input": []fields{{"type": "text", "text": prompt}}})
+		// A warm thread skips thread/start and thread/resume entirely.
+		args := withModel(fields{
+			"threadId": native, "input": []fields{{"type": "text", "text": prompt}},
+		})
+		if r.s.Effort != "" {
+			args["effort"] = r.s.Effort
+		}
+		if err := r.s.codexMode(args); err != nil {
+			return err
+		}
+		r.s.codexPlan = r.s.Plan
+		return c.request("turn", "turn/start", args)
 	}
 	var warm bool
 	if r.s.Native != "" {
@@ -84,11 +139,20 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 	} else {
 		method := "thread/start"
 		args := fields{"cwd": r.s.Cwd, "sandbox": "workspace-write", "approvalPolicy": "on-request"}
-		if r.s.Native != "" {
+		if r.s.Plan {
+			args["sandbox"], args["approvalPolicy"] = "read-only", "never"
+		}
+		if r.forkFrom != "" {
+			// Fork the provider history without attaching this client to
+			// the parent or bringing its transcript into Mimori.
+			method = "thread/fork"
+			args["threadId"] = r.forkFrom
+			args["excludeTurns"] = true
+		} else if r.s.Native != "" {
 			method = "thread/resume"
 			args["threadId"] = r.s.Native
 		}
-		err = c.request("thread", method, args)
+		err = c.request("thread", method, withModel(args))
 	}
 	if err != nil {
 		return turn.Disconnected, err
@@ -100,6 +164,7 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 		return c.send(cx.Frame{ID: json.RawMessage(id), Result: raw(fields{"decision": "decline"})})
 	}
 	a := approvals{map[string]string{}, make(chan answer)}
+	var steers <-chan *steer
 	stop := r.ctx.Done()
 	stopping := false
 	interrupt := func() error {
@@ -132,6 +197,17 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 					}
 				}
 				continue
+			case p := <-steers:
+				if !r.dispatchSteer(p) {
+					continue
+				}
+				if err := c.request("steer:"+p.id, "turn/steer", fields{
+					"threadId": native, "expectedTurnId": tid,
+					"input": []fields{{"type": "text", "text": p.text}},
+				}); err != nil {
+					return turn.Disconnected, err
+				}
+				continue
 			case x := <-a.replies:
 				if !a.live(x) {
 					continue
@@ -156,8 +232,23 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 			if json.Unmarshal(f.ID, &id) != nil {
 				continue
 			}
+			if ticket, ok := strings.CutPrefix(id, "steer:"); ok {
+				// A rejected correction does not fail the original task.
+				var receipt struct{ TurnID string }
+				if f.Error != nil {
+					var problem struct{ Message string }
+					json.Unmarshal(f.Error, &problem)
+					r.acknowledgeSteer(ticket, fmt.Errorf("Codex rejected steer: %s", problem.Message))
+				} else if json.Unmarshal(f.Result, &receipt) == nil && receipt.TurnID == tid {
+					r.acknowledgeSteer(ticket, nil)
+				}
+				// An invalid receipt leaves delivery uncertain until completion.
+				continue
+			}
 			var data struct {
-				Thread, Turn struct{ ID string }
+				Thread                 struct{ ID, ForkedFromID string }
+				Turn                   struct{ ID string }
+				Model, ReasoningEffort string
 			}
 			if f.Error != nil {
 				var problem struct{ Message string }
@@ -173,11 +264,16 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 			}
 			switch id {
 			case "thread":
+				if source := data.Thread.ForkedFromID; r.forkFrom != "" && source != "" && source != r.forkFrom {
+					return turn.Disconnected, errors.New("Codex forked a different thread")
+				}
 				native = data.Thread.ID
 				if _, err = c.bind(r.s.ID, native, true); err != nil {
 					return turn.Disconnected, err
 				}
 				if err = r.sessionID(native); err == nil {
+					r.s.codexModel, r.s.codexEffort = data.Model, data.ReasoningEffort
+					r.observedModel(data.Model)
 					if r.ctx.Err() != nil {
 						return turn.Interrupted, nil
 					}
@@ -193,6 +289,7 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 				} else {
 					deadline.Stop()
 					r.activity("Thinking")
+					steers = r.enableSteering()
 				}
 			}
 			if err != nil {
@@ -201,9 +298,9 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 			continue
 		}
 		var e struct {
-			ThreadID, TurnID, ItemID, Delta string
-			RequestID, Changes              json.RawMessage
-			Item                            struct {
+			ThreadID, TurnID, ItemID, Delta, ToModel string
+			RequestID, Changes                       json.RawMessage
+			Item                                     struct {
 				ID, Type, Text, Command string
 				Changes                 json.RawMessage
 			}
@@ -221,6 +318,9 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 				return turn.Disconnected, errors.New("duplicate Codex request ID")
 			}
 			switch {
+			case valid && r.s.Plan && (f.Method == "item/fileChange/requestApproval" || f.Method == "item/commandExecution/requestApproval"):
+				err = c.send(cx.Frame{ID: f.ID, Result: raw(fields{"decision": "decline"})})
+				r.write("\n[Approval declined in Plan mode]\n")
 			case valid && f.Method == "item/fileChange/requestApproval":
 				patch := patches[e.ItemID]
 				id := string(f.ID)
@@ -283,17 +383,25 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 			}
 		}
 		switch f.Method {
+		case "model/rerouted":
+			r.observedModel(e.ToModel)
 		case "item/agentMessage/delta":
 			seen[e.ItemID] = true
 			r.activity("Writing")
 			r.write(e.Delta)
+		case "item/plan/delta":
+			// Plan deltas may differ from the completed plan. Publish the
+			// canonical text once rather than appending both versions.
+			r.activity("Planning")
 		case "item/started":
 			r.activity(e.Item.Type)
 			if e.Item.Command != "" {
 				r.write("\n$ " + e.Item.Command + "\n")
 			}
 		case "item/completed":
-			if e.Item.Type == "agentMessage" {
+			if e.Item.Type == "plan" {
+				r.write("\n## Proposed plan\n\n" + e.Item.Text + "\n")
+			} else if e.Item.Type == "agentMessage" {
 				if !seen[e.Item.ID] {
 					r.write(e.Item.Text)
 				}

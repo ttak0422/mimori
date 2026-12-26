@@ -3,11 +3,16 @@ local configured
 local api = vim.api
 local client = require("mimori.client")
 local profiles = require("mimori.profiles")
+local models = require("mimori.models")
 local status = require("mimori.status")
 local ui = require("mimori.ui")
-M.open, M.new, M.reply, M.profile, M.stop, M.refresh =
-  ui.open, ui.new, ui.reply, ui.profile, ui.stop, status.refresh
+M.open, M.new, M.reply, M.profile, M.stop, M.refresh = ui.open, ui.new, ui.reply, ui.profile, ui.stop, status.refresh
+M.toggle = ui.toggle
 M.list_work = ui.list_work
+M.model = ui.model
+M.rename = ui.rename
+M.steer = ui.steer
+M.commands, M.file, M.mode, M.queue, M.diff, M.terminal = ui.commands, ui.file, ui.mode, ui.queue, ui.diff, ui.terminal
 local function highlights()
   for name, link in pairs({
     Running = "DiagnosticInfo",
@@ -29,13 +34,18 @@ function M.setup(config)
   local opts = vim.tbl_extend("force", {
     binary = "mimori-goda",
     state_dir = vim.env.MIMORI_STATE_DIR or (vim.fn.stdpath("state") .. "/mimori-v2"),
-    split = "below",
+    split = "tab",
     interval = 600,
     notify = true,
     history = false,
     keys = {},
   }, config or {})
-  assert(vim.tbl_contains({ "below", "above", "left", "right" }, opts.split), "invalid mimori split")
+  assert(vim.tbl_contains({ "tab", "below", "above", "left", "right" }, opts.split), "invalid mimori split")
+  if opts.panel then
+    for _, method in ipairs({ "open", "win", "close" }) do
+      assert(type(opts.panel[method]) == "function", "missing mimori panel." .. method)
+    end
+  end
   assert(type(opts.interval) == "number" and opts.interval >= 100, "mimori interval must be at least 100 ms")
   -- A live UI may contain outstanding decisions and unsent drafts. Never
   -- bind their handles to another profile root on a configuration reload.
@@ -68,6 +78,7 @@ function M.setup(config)
   command("", function()
     ui.open()
   end)
+  command("Toggle", M.toggle)
   command("All", function()
     ui.open(nil, true)
   end)
@@ -81,6 +92,20 @@ function M.setup(config)
     end
   end, { nargs = "*", range = true })
   command("Profile", M.profile)
+  command("Commands", M.commands)
+  command("File", M.file)
+  command("Mode", M.mode, {
+    nargs = "?",
+    complete = function()
+      return { "plan", "default" }
+    end,
+  })
+  command("Queue", M.queue)
+  command("Steer", M.steer)
+  command("Diff", M.diff)
+  command("Terminal", M.terminal)
+  command("Model", M.model, { nargs = "?" })
+  command("Rename", M.rename, { nargs = "*" })
   command("Refresh", ui.refresh)
   command("Stop", M.stop)
   command("Status", function()
@@ -96,6 +121,13 @@ function M.setup(config)
         "Mimori · " .. #s.threads .. " threads",
         "New threads: " .. (pref and pref.label or err or "Choose on first use"),
       }
+      if pref then
+        local model, why, effort = models.preferred(pref)
+        table.insert(lines, "Model: " .. (why or (model == "" and "Harness default" or model)))
+        if effort ~= "" then
+          table.insert(lines, "Effort: " .. effort)
+        end
+      end
       for id, msg in pairs(s.errors) do
         table.insert(lines, id .. " · " .. msg)
       end

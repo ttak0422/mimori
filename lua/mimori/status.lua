@@ -67,8 +67,12 @@ end
 function M.find(ref)
   return index[key(ref)]
 end
+function M.title(t)
+  local pending = (t.queued or 0) > 0 and ("  +%d queued"):format(t.queued) or ""
+  return (t.parent and "↳ BTW · " or "") .. (t.plan and "Plan · " or "") .. t.title .. pending
+end
 
-local function truncate(s, width)
+function M.truncate(s, width)
   if fn.strdisplaywidth(s) <= width then
     return s
   end
@@ -87,6 +91,7 @@ local function truncate(s, width)
 end
 
 function M.rows(snapshot, options)
+  local truncate = M.truncate
   options = options or {}
   local width = options.width or 48
   local lines = {}
@@ -97,7 +102,8 @@ function M.rows(snapshot, options)
         hidden = hidden + 1
       else
         local label, hl = M.label(t)
-        local text = label .. "  " .. (t.unread and "● " or "") .. (t.pinned and "★ " or "") .. t.title
+        local prefix = options.show_status == false and "" or label .. "  "
+        local text = prefix .. (t.unread and "● " or "") .. (t.pinned and "★ " or "") .. M.title(t)
         table.insert(lines, { text = truncate(text, width), hl = hl, ref = vim.deepcopy(t.ref) })
       end
     end
@@ -154,7 +160,15 @@ local function apply(p, r)
     for _, v in ipairs(r.Threads) do
       local t = {
         ref = { profile = p.id, id = v.ID },
+        parent = v.ParentID and { profile = p.id, id = v.ParentID } or nil,
+        resumable = (v.Native or "") ~= "",
+        plan = v.Plan or false,
+        queued = v.Queued or 0,
+        can_steer = v.CanSteer or false,
         title = clean(v.Title),
+        model = clean(v.Model),
+        effort = clean(v.Effort),
+        actual_model = clean(v.ActualModel),
         cwd = v.Cwd or "",
         status = v.Status,
         updated = v.Updated or 0,
@@ -173,14 +187,14 @@ local function apply(p, r)
         and not prev.stale
         and prev.run ~= ""
         and (
-          t.run == ""
+          t.run == "" and (t.status == "failed" or t.status == "disconnected")
           or t.status == "waiting"
             and (prev.status ~= "waiting" or prev.questions ~= t.questions or prev.approvals ~= t.approvals)
         )
       then
         local label = M.label(t)
         vim.notify(
-          "Mimori · " .. label .. " · " .. t.title,
+          "Mimori · " .. label .. " · " .. M.title(t),
           t.status == "failed" and vim.log.levels.ERROR or vim.log.levels.INFO
         )
       end

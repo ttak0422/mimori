@@ -5,6 +5,7 @@ vim.opt.runtimepath:prepend(arg[1] or ".")
 local mimori = require("mimori")
 local status = require("mimori.status")
 local client = require("mimori.client")
+local transport_request = client.request
 local root = vim.fn.tempname()
 local notices = {}
 vim.notify = function(msg)
@@ -58,7 +59,7 @@ client.request = function(p, q, cb)
   cb({
     Threads = { vim.deepcopy(r) },
     ID = q.ID,
-    Text = q.ID and "content " .. p.id or nil,
+    Text = q.ID and (r.Text or "content " .. p.id) or nil,
     Draft = q.ID and r.Draft or nil,
   })
 end
@@ -93,6 +94,17 @@ end)
 local snap = status.snapshot()
 assert(#snap.threads == 2 and snap.threads[1].ref.profile == "claude-code")
 assert(not vim.inspect(snap):find("private", 1, true))
+do
+  local t = snap.threads[1]
+  t.unread, t.pinned, t.plan, t.queued = true, true, true, 2
+  local label = "● ★ Plan · 仕事 B  +2 queued"
+  local full = status.rows(snap)[1]
+  local compact = status.rows(snap, { show_status = false, limit = 1 })
+  assert(full.text == "Approval  " .. label and compact[1].text == label)
+  assert(compact[1].hl == "MimoriWaiting" and vim.deep_equal(compact[1].ref, t.ref))
+  assert(#compact == 2 and compact[2].text == "+1 more" and not compact[2].ref)
+  assert(status.rows(snap, { show_status = false, width = 5 })[1].text == "● ★ …")
+end
 for width = 1, 22 do
   for _, row in ipairs(status.rows(snap, { width = width, limit = 1 })) do
     assert(vim.fn.strdisplaywidth(row.text) <= width)
@@ -102,7 +114,27 @@ off()
 local count = updates
 rows["claude-code"].Status, rows["claude-code"].Run, rows["claude-code"].Approvals = "completed", "", 0
 mimori.refresh()
-assert(count == updates and notices[1]:find("Done"))
+assert(count == updates and #notices == 0, "a completed turn should be silent")
+do
+  local t = rows["claude-code"]
+  local function transition(state, run, approvals, questions)
+    t.Status, t.Run, t.Approvals, t.Questions = state, run, approvals, questions
+    mimori.refresh()
+  end
+  transition("stopping", "stop")
+  transition("interrupted", "")
+  assert(#notices == 0, "a stopped turn should be silent")
+  transition("running", "ask")
+  transition("waiting", "ask", 1)
+  transition("waiting", "ask", 0, 1)
+  mimori.refresh()
+  assert(#notices == 2 and notices[1]:find("Approval") and notices[2]:find("Question"))
+  transition("failed", "")
+  transition("running", "disconnect")
+  transition("disconnected", "")
+  assert(#notices == 4 and notices[3]:find("Failed") and notices[4]:find("Disconnected"))
+  transition("completed", "", 0)
+end
 fail["claude-code"] = true
 mimori.refresh()
 snap = status.snapshot()
@@ -170,8 +202,155 @@ end)
 vim.fn.MimoriWorkResult(requests[6].ticket, {}, "unavailable")
 assert(failure == "unavailable" and #calls == before_work and #choices == 0)
 
+-- Older daemons ignore extra fields. Never retry a named send as a
+-- regular send, which would expose the first line as the session title.
+do
+  local sent = {}
+  vim.fn["goda#notify"] = function(_, method, ticket, encoded)
+    assert(method == "request")
+    table.insert(sent, vim.json.decode(encoded))
+    client.result(ticket, { Error = "unknown operation" })
+    return 1
+  end
+  for _, op in ipairs({ "send", "btw", "rename" }) do
+    local err
+    transport_request(
+      { id = "codex", provider = "codex", dir = root },
+      { Op = op, Title = "UI", Model = "small", Plan = true },
+      function(r)
+        err = r.Error
+      end
+    )
+    assert(err:find("No message sent", 1, true))
+    local q = sent[#sent]
+    assert(q.Op == (op == "rename" and op or op .. "-named") and q.Title == "UI" and q.Plan and q.Model == "small")
+  end
+  assert(#sent == 3)
+end
+
+-- A full-screen session keeps unsaved edits, the window layout and cursor
+-- intact, even when the next tab to its right is not the originating tab.
+local origin = api.nvim_get_current_tabpage()
+vim.cmd("tabnew")
+api.nvim_set_current_tabpage(origin)
+vim.cmd("vnew")
+api.nvim_buf_set_lines(0, 0, -1, false, { "unsaved text" })
+api.nvim_win_set_cursor(0, { 1, 3 })
+local editor, layout = api.nvim_get_current_win(), vim.fn.winlayout()
+local listed = vim.fn.getbufinfo({ buflisted = 1 })
+local function back_in_editor()
+  assert(api.nvim_get_current_tabpage() == origin and api.nvim_get_current_win() == editor)
+  assert(lines() == "unsaved text" and vim.bo.modified and api.nvim_win_get_cursor(0)[2] == 3)
+  assert(vim.deep_equal(layout, vim.fn.winlayout()) and #api.nvim_list_tabpages() == 2)
+  assert(#vim.fn.getbufinfo({ buflisted = 1 }) == #listed, "session left an empty buffer")
+end
+-- Toggle changes focus only, even with a draft and another editing window.
+do
+  local original = api.nvim_get_current_buf()
+  local function check_editor()
+    assert(api.nvim_get_current_tabpage() == origin and api.nvim_get_current_win() == editor)
+    assert(api.nvim_win_get_buf(editor) == original and lines() == "unsaved text" and vim.bo.modified)
+    assert(api.nvim_win_get_cursor(editor)[2] == 3 and vim.deep_equal(layout, vim.fn.winlayout()))
+  end
+  vim.cmd("MimoriToggle")
+  assert(vim.bo.filetype == "mimori-list")
+  local tab = api.nvim_get_current_tabpage()
+  local main = api.nvim_get_current_win()
+  mimori.open({ profile = "codex", id = "same" })
+  local chat = api.nvim_get_current_buf()
+  key("i")
+  vim.cmd.stopinsert()
+  local input = api.nvim_get_current_win()
+  api.nvim_buf_set_lines(0, 0, -1, false, { "unsent" })
+  api.nvim_win_set_cursor(input, { 1, 2 })
+  local view = vim.fn.winlayout()
+  for _ = 1, 2 do
+    vim.cmd("MimoriToggle")
+    check_editor()
+    mimori.toggle()
+    assert(api.nvim_get_current_tabpage() == tab and api.nvim_get_current_win() == input)
+    assert(lines() == "unsent" and api.nvim_win_get_cursor(input)[2] == 2)
+    assert(api.nvim_win_get_buf(main) == chat and vim.deep_equal(view, vim.fn.winlayout()))
+    assert(#api.nvim_list_tabpages() == 3)
+  end
+  vim.cmd("bwipeout!")
+  key("q")
+  back_in_editor()
+end
+-- Split mode leaves both windows in place. Keep a direct :Mimori as a
+-- valid entry point, even when the first toggle comes from its list.
+do
+  local layout_api = require("mimori.layout")
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].filetype = "mimori-list"
+  local win = layout_api.show(buf, false, "right")
+  local split_layout = vim.fn.winlayout()
+  assert(layout_api.toggle("right") and api.nvim_get_current_win() == editor)
+  assert(layout_api.toggle("right") and api.nvim_get_current_win() == win)
+  assert(vim.deep_equal(split_layout, vim.fn.winlayout()))
+  assert(layout_api.toggle("right") and api.nvim_get_current_win() == editor)
+  api.nvim_win_close(win, false)
+  back_in_editor()
+end
+rows.codex.Text = ("a line\n"):rep(100) .. "latest answer"
+vim.o.splitkeep = "screen"
+vim.cmd("Mimori")
+local session, main = api.nvim_get_current_tabpage(), api.nvim_get_current_win()
+local height = api.nvim_win_get_height(main)
+assert(session ~= origin and #api.nvim_tabpage_list_wins(session) == 1)
+assert(api.nvim_win_get_width(main) == vim.o.columns and height >= vim.o.lines - 3)
+api.nvim_set_current_win(editor)
+vim.cmd("Mimori")
+assert(api.nvim_get_current_win() == main)
+vim.fn.search("仕事 A", "cw")
+key("<CR>")
+assert(api.nvim_get_current_win() == main and lines():find("latest answer"))
+key("G")
+vim.cmd.redraw()
+local last = api.nvim_buf_line_count(0)
+key("i")
+vim.cmd.redraw()
+local input = api.nvim_get_current_win()
+assert(vim.bo.filetype == "mimori-input" and api.nvim_win_get_height(input) <= 5)
+assert(vim.fn.getwininfo(main)[1].botline == last, "reply hid the latest answer")
+assert(#api.nvim_tabpage_list_wins(session) == 2 and api.nvim_win_get_height(main) >= height * 0.75)
+vim.cmd("wincmd =")
+assert(api.nvim_win_get_height(input) <= 5, "equalizing windows expanded the reply")
+key("<Esc>q")
+assert(api.nvim_get_current_win() == main and api.nvim_win_get_height(main) == height)
+key("20G")
+key("i")
+vim.cmd("bwipeout!")
+assert(api.nvim_win_get_cursor(main)[1] == 20, "reply scrolled away from earlier messages")
+key("<BS>")
+assert(vim.bo.filetype == "mimori-list" and api.nvim_get_current_win() == main)
+-- A sticky panel and floating notifications may both be present in Nagi.
+local sidebar = api.nvim_open_win(api.nvim_create_buf(false, true), false, { split = "right", width = 20 })
+vim.wo[sidebar].winfixwidth = true
+api.nvim_open_win(api.nvim_create_buf(false, true), false, {
+  relative = "editor",
+  row = 0,
+  col = 0,
+  height = 1,
+  width = 10,
+  focusable = false,
+})
+key("q")
+back_in_editor()
+-- Keep a real split that was opened alongside the session.
+vim.cmd("Mimori")
+local view = api.nvim_get_current_win()
+local extra = api.nvim_open_win(api.nvim_win_get_buf(editor), false, { split = "right" })
+key("q")
+assert(not api.nvim_win_is_valid(view) and api.nvim_get_current_win() == extra)
+vim.cmd("tabclose")
+api.nvim_set_current_tabpage(origin)
+back_in_editor()
+rows.codex.Text = nil
+
 vim.cmd("MimoriNew unpublished")
 header_contains("Choose harness")
+assert(api.nvim_get_current_tabpage() ~= origin and #api.nvim_tabpage_list_wins(0) == 1)
 assert(vim.fn.filereadable(root .. "/default-profile") == 0)
 assert(vim.deep_equal(choices, { { codex = "Codex", ["claude-code"] = "Claude Code" } }))
 selection = "codex"
@@ -179,6 +358,17 @@ vim.cmd("MimoriProfile")
 header_contains("Codex")
 assert(lines() == "unpublished")
 key("<Esc>q")
+back_in_editor()
+vim.cmd("Mimori")
+local list_window = api.nvim_get_current_win()
+key("n")
+header_contains("Codex")
+assert(lines() == "unpublished" and #api.nvim_tabpage_list_wins(0) == 1)
+assert(api.nvim_get_current_win() == list_window)
+key("<Esc>q")
+assert(api.nvim_get_current_win() == list_window and vim.bo.filetype == "mimori-list")
+key("q")
+back_in_editor()
 vim.cmd("MimoriNew")
 header_contains("Codex")
 assert(lines() == "unpublished")
@@ -190,16 +380,59 @@ key("<Esc><CR>")
 assert(calls[first_send][1] == "claude-code" and calls[first_send][2].Op == "send")
 assert(lines() == "unpublished" and vim.bo.modifiable)
 key("q")
+back_in_editor()
+vim.cmd("bwipeout!")
+vim.cmd("tabonly")
+
+-- A delayed harness probe must not reopen a closed tab or lose the draft.
+do
+  vim.cmd("tabnew")
+  local source = api.nvim_get_current_win()
+  vim.cmd("Mimori")
+  local request, pending = client.request
+  client.request = function(p, q, cb)
+    if q.Op == "probe" then
+      pending = cb
+    else
+      request(p, q, cb)
+    end
+  end
+  vim.cmd("MimoriNew delayed")
+  key("q")
+  client.request = request
+  pending({})
+  assert(api.nvim_get_current_win() == source)
+  vim.cmd("MimoriNew")
+  assert(lines() == "delayed")
+  key("<Esc>q")
+  vim.cmd("tabclose")
+end
+-- A stale origin must not redirect a toggle to an unrelated tab.
+do
+  local unrelated = api.nvim_get_current_tabpage()
+  vim.cmd("tabnew")
+  local source = api.nvim_get_current_tabpage()
+  mimori.toggle()
+  local view = api.nvim_get_current_win()
+  api.nvim_set_current_tabpage(source)
+  vim.cmd("tabclose")
+  api.nvim_set_current_win(view)
+  mimori.toggle()
+  assert(api.nvim_get_current_win() == view and notices[#notices]:find("closed"))
+  key("q")
+  assert(api.nvim_get_current_tabpage() == unrelated)
+end
 mimori.open({ profile = "codex", id = "same" })
+local first_tab = api.nvim_get_current_tabpage()
 assert(lines():find("content codex", 1, true))
 vim.cmd("MimoriSend draft")
 header_contains("Codex")
 key("<Esc>q")
 vim.cmd("tabnew")
-local second_tab = api.nvim_get_current_tabpage()
 local file_win = api.nvim_get_current_win()
 vim.cmd.edit(other .. "/sample.txt")
 mimori.open({ profile = "claude-code", id = "same" })
+local second_tab = api.nvim_get_current_tabpage()
 assert(lines():find("content claude-code", 1, true))
 api.nvim_set_current_win(file_win)
 vim.cmd.edit(project .. "/sample.txt")
@@ -217,11 +450,11 @@ key("<Esc>")
 local draft_win = api.nvim_get_current_win()
 api.nvim_win_set_cursor(draft_win, { 1, 2 })
 mimori.open({ profile = "codex", id = "same" })
-assert(api.nvim_get_current_tabpage() ~= second_tab and lines():find("content codex", 1, true))
+assert(api.nvim_get_current_tabpage() == first_tab and lines():find("content codex", 1, true))
 api.nvim_set_current_tabpage(second_tab)
 assert(api.nvim_get_current_win() == draft_win and lines() == "newer" and api.nvim_win_get_cursor(0)[2] == 2)
 key("q")
-vim.cmd("tabprevious")
+api.nvim_set_current_tabpage(first_tab)
 vim.cmd("MimoriSend")
 header_contains("Codex")
 assert(lines() == "draft")
@@ -421,6 +654,305 @@ local saved = table.concat(vim.fn.readfile(shada, "b"), "\n")
 assert(saved:find("unrelated", 1, true))
 for _, marker in ipairs({ "cancelled-marker", "answer-marker", "other-marker", "secret-marker" }) do
   assert(not saved:find(marker, 1, true))
+end
+-- A late or canceled picker must never change another draft or its default.
+local models = require("mimori.models")
+local answered, choice, opened
+client.request = function(profile, q, cb)
+  if q.Op == "models" then
+    answered = cb
+    return
+  end
+  request(profile, q, cb)
+end
+vim.ui.select = function(items, options, choose)
+  if options.prompt:find("harness") then
+    choose(items[1])
+    return
+  end
+  opened = items
+  choose(choice)
+end
+installed = { codex = true, ["claude-code"] = true }
+vim.cmd("tabnew")
+vim.cmd("MimoriNew retain this text")
+header_contains("Harness default")
+key("M")
+header_contains("Loading models")
+choice = "sonnet"
+answered({ Models = { "sonnet", "opus", "sonnet" } })
+assert(vim.deep_equal(opened, { "", "sonnet", "opus", "Enter model ID…" }))
+header_contains("sonnet")
+choice = nil
+key("M")
+answered({ Models = { "opus" } })
+header_contains("sonnet")
+assert(lines() == "retain this text")
+key("M")
+choice = "opus"
+vim.cmd("tabnew")
+opened = nil
+answered({ Models = { "opus" } })
+assert(not opened)
+vim.cmd("MimoriNew another")
+header_contains("sonnet")
+key("M")
+local late = answered
+vim.cmd("MimoriProfile")
+late({ Models = { "opus" } })
+header_contains("Codex")
+header_contains("Harness default")
+assert(models.preferred(profiles.by_id["claude-code"]) == "sonnet")
+vim.ui.input = function(_, done)
+  done("custom/id")
+end
+choice = "Enter model ID…"
+key("M")
+answered({ Error = "offline" })
+header_contains("custom/id")
+assert(lines() == "another")
+vim.cmd("MimoriModel --invalid")
+header_contains("custom/id")
+vim.cmd("MimoriModel default")
+header_contains("Harness default")
+assert(models.preferred(profiles.by_id.codex) == "")
+vim.cmd("MimoriModel model-b")
+header_contains("model-b")
+key("q")
+rows.codex = {
+  ID = "old",
+  Cwd = project,
+  Model = "model-a",
+  ActualModel = "resolved-a",
+  Native = "old-native",
+  Title = "Old",
+  Status = "completed",
+  Run = "",
+}
+mimori.refresh()
+mimori.open({ profile = "codex", id = "old" })
+assert(vim.wo.winbar:find("resolved-a", 1, true) and lines():find("model-a", 1, true))
+vim.cmd("MimoriModel model-c")
+header_contains("model-c")
+assert(rows.codex.Model == "model-a")
+rows.codex.Model = "other-editor"
+mimori.refresh()
+local before = #calls
+key("ihello<Esc><CR>")
+assert(#calls == before and lines() == "hello" and notices[#notices]:find("model or effort changed"))
+vim.cmd("MimoriModel model-c")
+key("<CR>")
+assert(calls[before + 1][2].Model == "model-c" and calls[before + 1][2].PreviousModel == "other-editor")
+assert(lines() == "hello")
+vim.cmd("bwipeout!")
+rows.codex.Model, rows.codex.Status, rows.codex.Native, rows.codex.Draft = "model-a", "failed", "", "retry"
+mimori.refresh()
+mimori.open({ profile = "codex", id = "old" })
+vim.cmd("MimoriSend")
+header_contains("model-a")
+assert(lines() == "retry" and models.preferred(profiles.by_id.codex) == "model-c")
+-- /model consumes one line and never sends a prompt. Both choices are
+-- committed together, with effort remembered independently for each ID.
+vim.cmd("tabnew")
+vim.cmd("MimoriNew keep this")
+local levels, select_level
+local catalog = {
+  Models = { "small", "large", "fixed" },
+  Efforts = { small = { "low", "medium" }, large = { "medium", "high", "ultra" } },
+}
+vim.ui.select = function(items, options, choose)
+  if options.prompt:find("Effort") then
+    levels, select_level = items, choose
+  else
+    assert(vim.tbl_contains(items, choice))
+    choose(choice)
+  end
+end
+choice = "large"
+local start = #calls
+key("o/model<CR>")
+header_contains("Loading models")
+assert(lines() == "keep this", lines())
+answered(catalog)
+assert(vim.deep_equal(levels, { "", "medium", "high", "ultra" }))
+select_level(nil)
+header_contains("model-c")
+assert(models.preferred(profiles.by_id.codex) == "model-c")
+key("o/model<C-s>")
+answered(catalog)
+select_level("ultra")
+header_contains("large · ultra")
+assert(#calls == start and lines() == "keep this")
+choice = "small"
+key("M")
+answered(catalog)
+assert(vim.deep_equal(levels, { "", "low", "medium" }))
+select_level("low")
+header_contains("small · low")
+choice = "large"
+key("o/model<Esc><CR>")
+answered(catalog)
+assert(levels[1] == "ultra")
+select_level("high")
+header_contains("large · high")
+choice = "fixed"
+key("M")
+levels = nil
+answered(catalog)
+assert(not levels)
+header_contains("fixed")
+assert(not vim.b.mimori_header:find("high"))
+choice = "small"
+key("M")
+answered(catalog)
+assert(levels[1] == "low")
+select_level("medium")
+vim.cmd("tabnew")
+vim.cmd("MimoriNew")
+header_contains("small · medium")
+choice = "large"
+key("i/model<CR>")
+answered(catalog)
+assert(levels[1] == "high" and lines() == "")
+local late_level = select_level
+vim.cmd("tabnew")
+late_level("ultra")
+vim.cmd("MimoriNew")
+header_contains("small · medium")
+key("idiscuss /model<CR>next line<Esc>")
+assert(lines() == "discuss /model\nnext line")
+assert(#calls == start + 2) -- two new draft probes
+key("<CR>")
+local sent_prompt = calls[start + 3][2]
+assert(sent_prompt.Op == "send" and sent_prompt.Model == "small" and sent_prompt.Effort == "medium")
+assert(sent_prompt.Prompt == "discuss /model\nnext line")
+
+-- The existing thread's effort wins over the new-draft preference. An
+-- external effort-only change invalidates the picker and prevents sending.
+rows.codex = {
+  ID = "effort",
+  Cwd = project,
+  Model = "small",
+  Effort = "low",
+  Native = "native",
+  Title = "Effort",
+  Status = "completed",
+}
+mimori.refresh()
+mimori.open({ profile = "codex", id = "effort" })
+assert(vim.wo.winbar:find("small · low"))
+vim.cmd("MimoriSend draft")
+header_contains("small · low")
+choice = "small"
+key("M")
+answered(catalog)
+assert(vim.deep_equal(levels, { "low", "medium" }))
+rows.codex.Effort = "medium"
+mimori.refresh()
+select_level("low")
+header_contains("small · low")
+start = #calls
+key("<CR>")
+assert(#calls == start and lines() == "draft")
+key("M")
+answered(catalog)
+select_level("low")
+key("<CR>")
+assert(calls[start + 1][2].Effort == "low" and calls[start + 1][2].PreviousEffort == "medium")
+
+-- A side question uses the live parent, independently of its staged reply.
+-- Keep concurrent drafts, approvals and focus separate across the two panes.
+do
+  local parent = { profile = "codex", id = "effort" }
+  local row = rows.codex
+  row.Run, row.Status, row.Approvals = "working", "waiting", 1
+  mimori.refresh()
+  local left = api.nvim_get_current_win()
+  local original = api.nvim_get_current_buf()
+  local sent, ack, child
+  client.request = function(p, q, cb)
+    if p.id ~= "codex" or q.Op == "probe" then
+      return request(p, q, cb)
+    end
+    if q.Op ~= "list" then
+      assert(q.Op == "btw" and q.ID == row.ID)
+      sent, ack = q, cb
+      return
+    end
+    cb({
+      Threads = { row, child },
+      ID = q.ID,
+      Text = q.ID == row.ID and "main" or "separate",
+      Draft = child and q.ID == child.ID and child.Draft or nil,
+    })
+  end
+  key("o/btw<CR>")
+  header_contains("BTW")
+  header_contains("small · medium")
+  assert(not sent and lines() == "" and #api.nvim_tabpage_list_wins(0) == 3)
+  assert(api.nvim_win_get_position(left)[2] < api.nvim_win_get_position(0)[2])
+  local branch_win, branch_layout = api.nvim_get_current_win(), vim.fn.winlayout()
+  vim.cmd.stopinsert()
+  mimori.toggle()
+  assert(not vim.t.mimori_origin)
+  mimori.toggle()
+  assert(api.nvim_get_current_win() == branch_win and vim.deep_equal(branch_layout, vim.fn.winlayout()))
+  assert(api.nvim_win_get_buf(left) == original and api.nvim_buf_get_lines(original, 0, -1, false)[1] == "draft")
+  key("iquestion<CR>details<Esc>q")
+  assert(vim.bo.filetype == "mimori" and vim.b.mimori_thread == status.key(parent))
+  key("i")
+  header_contains("small · low")
+  key("o/btw<C-s>")
+  assert(lines() == "question\ndetails" and not sent)
+  key("<C-s>")
+  assert(sent.Prompt == "question\ndetails" and sent.Model == "small" and sent.Effort == "medium")
+  ack({ Error = "fork unavailable" })
+  assert(vim.bo.modifiable and lines() == sent.Prompt)
+  vim.cmd("bwipeout!")
+  api.nvim_set_current_win(left)
+  api.nvim_buf_set_lines(original, -1, -1, false, { "/btw　追加の質問" })
+  key("GA<CR>")
+  assert(sent.Prompt == "追加の質問" and not vim.bo.modifiable)
+  child =
+    { ID = "branch", ParentID = row.ID, Title = sent.Prompt, Status = "completed", Cwd = project, Native = "child-id" }
+  api.nvim_set_current_win(left)
+  ack({ Threads = { row, child }, ID = child.ID })
+  assert(api.nvim_get_current_win() == left and lines() == "draft")
+  assert(status.find(parent).approvals == 1 and not vim.inspect(status.snapshot()):find("child-id"))
+  mimori.open()
+  assert(lines():find("BTW · 追加の質問", 1, true))
+  vim.fn.search("追加の質問", "cw")
+  key("<CR>")
+  assert(lines():find("separate") and vim.b.mimori_parent == status.key(parent))
+  assert(#api.nvim_tabpage_list_wins(0) == 2)
+  sent = nil
+  key("i")
+  key("i/btw nested<CR>")
+  assert(not sent and lines() == "/btw nested" and notices[#notices]:find("main thread"))
+  key("q")
+  assert(vim.b.mimori_thread == "codex/branch")
+  key("q")
+  assert(lines():find("main") and #api.nvim_tabpage_list_wins(0) == 1)
+  child.Native, child.Run, child.Status, child.Draft = "", "", "disconnected", "retry question"
+  mimori.open({ profile = "codex", id = child.ID })
+  assert(lines():find("retry /btw", 1, true))
+  key("i")
+  assert(not sent and lines() == child.Draft)
+  key("<C-s>")
+  assert(sent.ID == row.ID and sent.Op == "btw" and sent.Prompt == child.Draft)
+  ack({ Error = "no connection" })
+  key("q")
+  sent = nil
+  key("i")
+  assert(lines() == "draft")
+  key("o/side literal<CR>discuss /btw<CR>/btwmore<Esc>")
+  assert(not sent and lines() == "draft\n/side literal\ndiscuss /btw\n/btwmore")
+  key("o/btw private<Esc>gg<C-s>")
+  assert(not sent and notices[#notices]:find("cursor"))
+  vim.cmd("tabnew")
+  vim.cmd("MimoriNew /btw no parent")
+  key("<CR>")
+  assert(not sent and lines() == "/btw no parent" and notices[#notices]:find("main thread"))
 end
 vim.fn.delete(root, "rf")
 print("Profiles, draft ownership, buffer recovery, status, ambiguous send and private answers passed")

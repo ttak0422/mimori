@@ -43,22 +43,42 @@ local function await(label, test)
 end
 
 local function thread()
-  return status.snapshot().threads[1]
+  return vim.iter(status.snapshot().threads):find(function(t)
+    return not t.parent
+  end)
+end
+
+local function branch()
+  return vim.iter(status.snapshot().threads):find(function(t)
+    return t.parent
+  end)
 end
 
 local function chat(state, message)
   await(message, function()
     return thread() and thread().status == state and vim.bo.filetype == "mimori" and text():find(message, 1, true)
   end)
+  assert(#vim.api.nvim_list_tabpages() == 2 and #vim.api.nvim_tabpage_list_wins(0) == 1, "extra chat windows")
 end
 
-local function submit(command)
+local function submit(command, name)
   vim.cmd(command)
   await("composer", function()
     return vim.bo.filetype == "mimori-input"
   end)
+  local tab = vim.api.nvim_get_current_tabpage()
   vim.cmd.stopinsert()
+  if name then
+    local prompt = text()
+    vim.fn.feedkeys(vim.keycode("o/name " .. name .. "<CR>"), "xt")
+    assert(not thread() and text() == prompt, "naming an unsent draft must leave the prompt alone")
+    vim.cmd.stopinsert()
+  end
   vim.fn.feedkeys(vim.keycode("<CR>"), "xt")
+  await("submitted draft", function()
+    return vim.bo.filetype == "mimori"
+  end)
+  assert(vim.api.nvim_get_current_tabpage() == tab, "send replaced the session tab")
 end
 
 local function change_harness(cancel)
@@ -81,10 +101,7 @@ local function change_harness(cancel)
     return offered ~= nil
   end)
   vim.ui.select = picker
-  assert(
-    offered.codex and offered["claude-code"] and not offered.claude and not offered.bedrock,
-    vim.inspect(offered)
-  )
+  assert(offered.codex and offered["claude-code"] and not offered.claude and not offered.bedrock, vim.inspect(offered))
 end
 
 -- Read the CLI's private database via the packaged Goda host. No harness
@@ -130,8 +147,10 @@ end
 
 local saved = env.HOME .. "/thread-id"
 if step == "start" then
-  submit("MimoriNew first")
+  submit("MimoriNew first", "前の名前")
   chat("waiting", "fixture-approval")
+  assert(thread().title == "前の名前")
+  assert(text():find("fixture-small", 1, true) and thread().actual_model == "fixture-small")
   assert(text():find("example.lua", 1, true) and not text():find("+obsolete", 1, true))
   assert(text():find("stream-begin", 1, true), "missing delta before approval")
   assert(choices == 1 and thread().ref.profile == "codex")
@@ -148,18 +167,126 @@ else
     return thread() and vim.bo.filetype == "mimori-list"
   end)
   assert(thread().ref.id == vim.fn.readfile(saved)[1])
+  local expected = step == "approve" and "前の名前" or "別の名前"
+  assert(thread().title == expected and text():find(expected, 1, true), "missing title in the reopened list")
   mimori.open(thread().ref)
   if step == "approve" then
     chat("waiting", "fixture-approval")
+    local parent = vim.api.nvim_get_current_win()
+    submit("MimoriSend /btw question")
+    await("BTW reply", function()
+      return branch() and branch().status == "completed" and text():find("question-ok", 1, true)
+    end)
+    local right = vim.api.nvim_get_current_win()
+    assert(vim.api.nvim_win_get_position(right)[2] > vim.api.nvim_win_get_position(parent)[2])
+    assert(vim.deep_equal(branch().parent, thread().ref) and branch().ref.id ~= thread().ref.id)
+    assert(vim.wo.winbar:find("BTW") and not text():find("fixture-approval", 1, true))
+    assert(thread().approvals == 1 and thread().status == "waiting")
+    submit("MimoriSend more")
+    await("BTW follow-up", function()
+      return branch().status == "completed" and text():find("more-ok", 1, true)
+    end)
+    assert(vim.api.nvim_get_current_win() == right and text():find("question-ok", 1, true))
+    vim.fn.feedkeys("a", "xt")
+    await("archive branch", function()
+      return branch().archived
+    end)
+    vim.fn.feedkeys("q", "xt")
+    assert(vim.api.nvim_get_current_win() == parent and not text():find("question", 1, true))
+    chat("waiting", "fixture-approval")
+    vim.cmd("MimoriSend sketch")
+    vim.cmd.stopinsert()
+    local pending_run, draft = thread().run, vim.api.nvim_get_current_buf()
+    vim.fn.feedkeys(vim.keycode("o/rename 別の名前<CR>"), "xt")
+    await("rename during approval", function()
+      return thread().title == "別の名前" and text() == "sketch"
+    end)
+    assert(vim.api.nvim_get_current_buf() == draft and thread().run == pending_run)
+    assert(thread().approvals == 1 and thread().queued == 0 and branch().title == "question")
+    vim.cmd.stopinsert()
+    vim.fn.feedkeys(vim.keycode("o/plan<CR>"), "xt")
+    assert(text() == "sketch" and vim.b.mimori_header:find("Queue") and vim.b.mimori_header:find("Plan"))
+    vim.fn.feedkeys(vim.keycode("<C-s>"), "xt")
+    chat("waiting", "Queued")
+    assert(thread().queued == 1 and not thread().plan and thread().approvals == 1)
+    assert(not vim.inspect(status.snapshot()):find("sketch"))
+    local select = vim.ui.select
+    vim.ui.select = function(items, _, choose)
+      assert(items[1].edit and items[1].label:find("sketch"))
+      choose(items[1])
+    end
+    vim.fn.feedkeys("Q", "xt")
+    await("edit queue", function()
+      return thread().queued == 0 and vim.bo.filetype == "mimori-input"
+    end)
+    vim.ui.select = select
+    assert(text() == "sketch" and vim.b.mimori_header:find("Plan"))
+    vim.cmd.stopinsert()
+    vim.fn.feedkeys(vim.keycode("A revised<Esc><CR>"), "xt")
+    chat("waiting", "sketch revised")
     vim.fn.feedkeys("y", "xt")
     chat("waiting", "fixture-color?")
     assert(thread().questions == 1 and thread().approvals == 0)
     vim.fn.feedkeys("y", "xt")
-    chat("completed", "stream-end")
+    chat("completed", "proposed steps")
+    assert(thread().plan and thread().queued == 0 and text():find("stream-end", 1, true))
     assert(not text():find("fixture-approval", 1, true), "approval leaked into saved chat")
     assert(choices == 1 and thread().unread)
-    submit("MimoriSend follow-up")
-    chat("completed", "follow-up-ok")
+    local picker = vim.ui.select
+    vim.ui.select = function(items, opts, choose)
+      if opts.prompt:find("Effort") then
+        assert(vim.deep_equal(items, { "", "medium", "high" }))
+        choose("high")
+      else
+        assert(vim.tbl_contains(items, "fixture-small") and vim.tbl_contains(items, "fixture-large"))
+        choose("fixture-large")
+      end
+    end
+    vim.fn.feedkeys("I", "xt")
+    assert(text() == "Implement the plan above." and not vim.b.mimori_header:find("Plan"))
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "follow-up" })
+    vim.cmd.stopinsert()
+    assert(vim.b.mimori_header:find("fixture-small", 1, true))
+    vim.fn.feedkeys(vim.keycode("o/model<CR>"), "xt")
+    await("model selection", function()
+      return vim.b.mimori_header:find("fixture-large · high", 1, true)
+    end)
+    vim.ui.select = picker
+    assert(text() == "follow-up" and thread().model == "" and thread().effort == "")
+    vim.cmd.stopinsert()
+    vim.fn.feedkeys(vim.keycode("<CR>"), "xt")
+    chat("running", "follow-up-ok")
+    local run = thread().run
+    vim.cmd("MimoriSend queued correction")
+    vim.cmd.stopinsert()
+    vim.fn.feedkeys(vim.keycode("<C-s>"), "xt")
+    chat("running", "queued correction")
+    assert(thread().queued == 1 and thread().run == run)
+    vim.ui.select = function(items, opts, choose)
+      for i, item in ipairs(items) do
+        local label = opts.format_item(item)
+        if label:find("Steer", 1, true) and label:find("queued correction", 1, true) then
+          return choose(item, i)
+        end
+      end
+      error("No steer action for queued correction")
+    end
+    vim.fn.feedkeys("Q", "xt")
+    chat("running", "queue-steered")
+    vim.ui.select = picker
+    assert(thread().queued == 0 and thread().run == run)
+    vim.cmd("MimoriSend direct correction")
+    vim.cmd.stopinsert()
+    vim.cmd("MimoriSteer")
+    chat("completed", "draft-steered")
+    assert(thread().result == run and thread().queued == 0)
+    for _, message in ipairs({ "queued correction", "direct correction" }) do
+      local _, count = text():gsub(message, "")
+      assert(count == 1, text())
+    end
+    assert(not thread().plan)
+    assert(text():find("fixture-large · high", 1, true) and thread().model == "fixture-large")
+    assert(thread().effort == "high" and vim.wo.winbar:find("fixture-large · high", 1, true))
     assert(thread().ref.id == vim.fn.readfile(saved)[1])
     assert(thread().approvals == 0 and thread().questions == 0 and thread().unread)
     assert(text():find("stream-end", 1, true) and not text():find("late-delta", 1, true))
@@ -180,6 +307,7 @@ else
     await("archived list", function()
       return text():find("Archived")
     end)
+    assert(vim.fn.search("別の名前", "cw") > 0)
     vim.fn.feedkeys("a", "xt")
     await("unarchive", function()
       return not thread().archived
@@ -190,6 +318,18 @@ else
   else
     -- The runner stopped the daemon. Verify saved history before a new turn.
     chat("completed", "follow-up-ok")
+    assert(text():find("queued correction", 1, true) and text():find("direct correction", 1, true))
+    assert(not text():find("question-ok", 1, true) and vim.deep_equal(branch().parent, thread().ref))
+    mimori.open(branch().ref)
+    await("saved BTW transcript", function()
+      return text():find("more-ok", 1, true)
+    end)
+    assert(not text():find("follow-up-ok", 1, true))
+    vim.fn.feedkeys("q", "xt")
+    chat("completed", "follow-up-ok")
+    assert(
+      thread().model == "fixture-large" and thread().effort == "high" and text():find("fixture-large · high", 1, true)
+    )
     assert(text():find("stream-end", 1, true) and not text():find("fixture-approval", 1, true))
     assert(thread().pinned and not thread().archived and not thread().unread)
     submit("MimoriSend again")
@@ -202,9 +342,11 @@ else
     end)
     assert(choices == 0, "profile selection must survive editor restarts")
     assert(vim.b.mimori_header:find("Codex") and text() == "unsent")
+    assert(vim.b.mimori_header:find("fixture-large · high", 1, true))
     if env.MIMORI_TEST_CLAUDE == "1" then
       change_harness(false)
       assert(vim.b.mimori_header:find("Claude") and text() == "unsent")
+      assert(vim.b.mimori_header:find("Harness default", 1, true))
       vim.cmd("tabnew")
       vim.cmd("MimoriNew another")
       await("explicitly changed harness", function()

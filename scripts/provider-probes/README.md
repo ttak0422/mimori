@@ -9,13 +9,13 @@ alone. No global Claude installation or real credentials are needed.
 
 * [Codex](../../internal/codex/server_test.go) uses stdio with a temporary
   `CODEX_HOME` and a loopback Responses fixture.
-  The fixture holds the request open. The probe interrupts the turn, checks the
+  The fixture holds the request open. The probe steers and interrupts the turn, checks the
   terminal notification, replaces the app server, and resumes the same thread.
 * [Claude Code](../../providers/claude/bedrock.test.js) uses temporary CLI
   fixtures to check process reuse, approvals and recovery after a lost CLI.
   The SDK also runs against a loopback Bedrock endpoint and a simulated AWS
   event stream to test denial, resume, an approved fixture write, questions,
-  interruption of an open request and an HTTP 403 error.
+  steering during a tool call, interruption of an open request and an HTTP 403 error.
 
 These probes do not exercise live AWS, organization policy, installed skills,
 MCP servers, actual model behavior, or Codex approval requests. Never substitute

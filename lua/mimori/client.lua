@@ -44,6 +44,9 @@ function M.result(ticket, response)
   if job.key then
     s.reads[job.key] = nil
   end
+  if job.request.Title and response.Error == "unknown operation" then
+    response.Error = "This daemon does not support session names. Retry with an updated daemon. No message sent."
+  end
   for _, done in ipairs(job.callbacks) do
     local ok, err = pcall(done, response)
     if not ok then
@@ -72,6 +75,18 @@ end
 
 function M.request(profile, req, done, join)
   req.Provider, req.Dir = profile.provider, profile.dir
+  -- Older hosts and daemons silently ignore unknown JSON fields. Require a
+  -- distinct operation to avoid silently dropping a title or model selection.
+  if req.Title and (req.Op == "send" or req.Op == "btw") then
+    req.Op = req.Op .. "-named"
+  elseif req.Op == "btw" and (req.Plan or req.PreviousPlan) then
+    req.Op = "btw-mode"
+  elseif req.Op == "send" and (req.Plan or req.PreviousPlan) then
+    req.Op = "send-mode"
+  elseif req.Op == "send" and (req.Model or "") ~= "" then
+    local effort = (req.Effort or "") ~= "" or (req.PreviousEffort or "") ~= ""
+    req.Op = effort and "send-effort" or "send-model"
+  end
   local key = req.Op == "list" and (profile.id .. "/" .. (req.ID or "")) or nil
   enqueue(req, done, key, join)
 end

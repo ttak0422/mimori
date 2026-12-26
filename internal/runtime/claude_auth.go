@@ -25,7 +25,7 @@ func (r *run) claudeEnvironment() (environment []string, binary, model string, e
 	case "claude-code":
 		binary, err = claudeCLI()
 		// A nil Cmd.Env inherits the daemon's environment. Claude Code owns
-		// account, backend and model selection. Do not serialize credentials.
+		// account, backend and default model. Do not serialize credentials.
 		return nil, binary, "", err
 	case "bedrock":
 		model = os.Getenv("MIMORI_BEDROCK_MODEL")

@@ -19,7 +19,7 @@
             dontNpmBuild = true;
             installPhase = ''
               mkdir -p "$out"
-              cp -R node_modules bedrock.js bridge.js package.json "$out/"
+              cp -R node_modules bedrock.js bridge.js models.js package.json "$out/"
             '';
           };
           runtime = pkgs.buildGoModule {
@@ -38,7 +38,10 @@
           };
         in {
           inherit claude;
-          neovim = pkgs.runCommand "mimori-nvim" {} ''
+          neovim = pkgs.runCommand "mimori-nvim" {
+            passthru.hasToggle = true;
+            passthru.hasPanel = true;
+          } ''
             mkdir -p "$out"
             cp -R ${./lua} "$out/lua"
           '';
@@ -60,9 +63,14 @@
         in {
           inherit (packages) default;
           editor = pkgs.runCommand "mimori-editor-tests" {
-            nativeBuildInputs = [ pkgs.python3 pkgs.neovim-unwrapped ];
+            nativeBuildInputs = [ pkgs.python3 pkgs.neovim-unwrapped pkgs.git ];
           } ''
             nvim -u NONE -i NONE -n --headless -l ${./tests/editor.lua} ${packages.neovim}
+            nvim -u NONE -i NONE -n --headless -l ${./tests/panel.lua} ${packages.neovim}
+            nvim -u NONE -i NONE -n --headless -l ${./tests/reply_history.lua} ${packages.neovim}
+            nvim -u NONE -i NONE -n --headless -l ${./tests/changes.lua} ${packages.neovim}
+            nvim -u NONE -i NONE -n --headless -l ${./tests/workflow.lua} ${packages.neovim}
+            nvim -u NONE -i NONE -n --headless -l ${./tests/completion.lua} ${packages.neovim}
             python3 ${./tests/e2e}/run.py ${packages.default}/bin/mimori-goda ${goda} ${packages.neovim} \
               --with-claude --work-cli ${packages.default}/bin/mimori
             touch "$out"

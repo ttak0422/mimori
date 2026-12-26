@@ -35,23 +35,71 @@ func TestClaudeBridgeFixture(t *testing.T) {
 				t.Fatal("missing bridge setup")
 			}
 			native = frame["resume"].(string)
-			if native == "" {
+			if parent, ok := frame["forkFrom"].(string); ok {
+				if parent == "" || native != "" {
+					t.Fatal("invalid fork setup")
+				}
+				switch prompt {
+				case "fork":
+					native = "fork-of-" + parent
+				case "reuse-parent":
+					native = parent
+				case "idless":
+					out.Encode(claudeEvent{Kind: "end", Run: id, Status: "completed"})
+					return
+				default:
+					t.Fatal("unexpected fork")
+				}
+			} else if native == "" {
 				if prompt == "resume" {
 					t.Fatal("missing resume")
 				}
 				native = fmt.Sprint(os.Getpid())
 			}
 			out.Encode(claudeEvent{Kind: "session", Run: id, ID: native})
+			model := "cli-default"
+			if requested, exists := frame["model"]; exists {
+				if requested == "" {
+					t.Fatal("CLI defaults must omit model")
+				}
+				model = "resolved-" + requested.(string)
+			}
+			if want, ok := strings.CutPrefix(prompt, "effort="); ok {
+				if got, set := frame["effort"]; (want == "" && set) || (want != "" && got != want) {
+					t.Fatalf("expected effort %q, got %v", want, got)
+				}
+			}
+			if prompt == "plan" && frame["plan"] != true || prompt == "default" && frame["plan"] != nil {
+				t.Fatal("unexpected plan setting", frame)
+			}
+			out.Encode(claudeEvent{Kind: "model", Run: id, Model: model})
 		} else {
 			if len(frame) != 2 {
 				t.Fatal("repeated setup")
 			}
 			// Late replies or requests must not affect the new run.
 			out.Encode(claudeEvent{Kind: "approval", Run: previous, ID: "ask", Text: "stale"})
+			out.Encode(claudeEvent{Kind: "model", Run: previous, Model: "stale"})
 			out.Encode(claudeEvent{Kind: "text", Run: previous, Text: "stale"})
 			out.Encode(claudeEvent{Kind: "end", Run: previous, Status: "failed"})
 		}
 		switch prompt {
+		case "stay running":
+			for {
+				var next fields
+				if in.Decode(&next) != nil || next["run"] != id || next["id"] == "" || next["steer"] == nil {
+					t.Fatal("invalid steer")
+				}
+				key := next["id"].(string)
+				out.Encode(claudeEvent{Kind: "steered", Run: "stale", ID: key})
+				out.Encode(claudeEvent{Kind: "steered", Run: id, ID: "wrong"})
+				if next["steer"] == "rejected" {
+					out.Encode(claudeEvent{Kind: "steer_error", Run: id, ID: key, Text: "unsupported correction"})
+					continue
+				}
+				out.Encode(claudeEvent{Kind: "steered", Run: id, ID: key})
+				break
+			}
 		case "approve", "interrupt":
 			out.Encode(claudeEvent{Kind: "approval", Run: id, ID: "ask", Text: "current"})
 			var reply fields
@@ -172,6 +220,77 @@ func TestClaudeReuseAndIsolation(t *testing.T) {
 	waitClaudeExit(t, p)
 }
 
+func TestClaudePlanMode(t *testing.T) {
+	m := claudeFixture(t)
+	plan := true
+	parent := claudeRequest(t, m, Request{Prompt: "default"}, turn.Completed)
+	original := claudeChild(m, parent.ID)
+	mode := claudeRequest(t, m, Request{Op: "send-mode", ID: parent.ID, Plan: &plan, Prompt: "plan"}, turn.Completed)
+	p := claudeChild(m, parent.ID)
+	if p == original || !p.plan || mode.Threads[0].Native != parent.Threads[0].Native {
+		t.Fatal("plan mode did not resume the original session", mode)
+	}
+	claudeRequest(t, m, Request{ID: parent.ID, Prompt: "more"}, turn.Completed)
+	if claudeChild(m, parent.ID) != p {
+		t.Fatal("plan follow-up restarted a warm bridge")
+	}
+	child := claudeRequest(t, m, Request{Op: "btw", ID: parent.ID, Prompt: "fork"}, turn.Completed)
+	if !claudeChild(m, child.ID).plan {
+		t.Fatal("fork lost plan mode")
+	}
+	plan = false
+	claudeRequest(t, m, Request{Op: "send-mode", ID: parent.ID, Plan: &plan, Prompt: "default"}, turn.Completed)
+	if resumed := claudeChild(m, parent.ID); resumed == p || resumed.plan || !claudeChild(m, child.ID).plan {
+		t.Fatal("failed to restore only the parent to default mode")
+	}
+}
+
+func TestClaudeForkWhileParentWaits(t *testing.T) {
+	m := claudeFixture(t)
+	model, effort := "sonnet", "high"
+	parent := claudeRequest(t, m, Request{Prompt: "approve", Model: &model, Effort: &effort}, turn.Waiting)
+	main := claudeChild(m, parent.ID)
+	source := parent.Threads[0]
+	child := claudeRequest(t, m, Request{Op: "btw", ID: parent.ID, Prompt: "fork"}, turn.Completed)
+	p := claudeChild(m, child.ID)
+	if p == nil || p == main || p.model != model || p.effort != effort || !strings.Contains(child.Text, "reply:fork") {
+		t.Fatal("expected a separate bridge with inherited settings", child)
+	}
+	claudeRequest(t, m, Request{ID: child.ID, Prompt: "follow-up"}, turn.Completed)
+	if claudeChild(m, child.ID) != p {
+		t.Fatal("restarted a warm fork")
+	}
+	if err := p.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	waitClaudeExit(t, p)
+	resumed := claudeRequest(t, m, Request{ID: child.ID, Prompt: "resume"}, turn.Completed)
+	// The waiting parent sorts before the completed fork.
+	if len(resumed.Threads) != 2 || resumed.Threads[1].ID != child.ID || resumed.Threads[1].Native != "fork-of-"+source.Native {
+		t.Fatal("did not resume the fork", resumed)
+	}
+	done := claudeRequest(t, m, Request{Op: "allow", ID: parent.ID, Run: source.Run, Decision: parent.Pending[0].ID}, turn.Completed)
+	if claudeChild(m, parent.ID) != main || !strings.Contains(done.Text, "reply:approve") || strings.Contains(done.Text, "fork") {
+		t.Fatal("fork interfered with parent", done)
+	}
+}
+
+func TestClaudeForkRequiresDistinctSession(t *testing.T) {
+	m := claudeFixture(t)
+	parent := claudeRequest(t, m, Request{Prompt: "first"}, turn.Completed)
+	for _, prompt := range []string{"reuse-parent", "idless"} {
+		child := claudeRequest(t, m, Request{Op: "btw", ID: parent.ID, Prompt: prompt}, turn.Disconnected)
+		if claudeChild(m, child.ID) != nil {
+			t.Fatal("retained an invalid fork")
+		}
+		for _, row := range child.Threads {
+			if row.ID == child.ID && row.Native != "" {
+				t.Fatal("bound an invalid fork", row)
+			}
+		}
+	}
+}
+
 func TestClaudeIdleResume(t *testing.T) {
 	m := claudeFixture(t)
 	m.idleDuration = 150 * time.Millisecond
@@ -189,6 +308,60 @@ func TestClaudeIdleResume(t *testing.T) {
 	if resumed.Threads[0].Native != first.Threads[0].Native || claudeChild(m, first.ID) == p {
 		t.Fatal(resumed)
 	}
+}
+
+func TestClaudeModelSwitch(t *testing.T) {
+	m := claudeFixture(t)
+	var id, native string
+	send := func(model, want string) *claudeProcess {
+		t.Helper()
+		res := claudeRequest(t, m, Request{ID: id, Prompt: "turn", Model: &model}, turn.Completed)
+		row := res.Threads[0]
+		if id == "" {
+			id, native = row.ID, row.Native
+		}
+		if row.Native == "" || row.Native != native || row.Model != model || row.ActualModel != want {
+			t.Fatalf("expected override %q, effective %q in %q: %+v", model, want, native, row)
+		}
+		return claudeChild(m, id)
+	}
+	first := send("", "cli-default")
+	second := send("sonnet", "resolved-sonnet")
+	waitClaudeExit(t, first)
+	if send("sonnet", "resolved-sonnet") != second {
+		t.Fatal("restarted a query for an unchanged model alias")
+	}
+	send("opus", "resolved-opus")
+	waitClaudeExit(t, second)
+	if res := m.handle(Request{Op: "send", ID: id, Provider: m.provider, Model: new(string), Prompt: "turn"}); res.Error == "" {
+		t.Fatal("cleared an explicit model on a resumed query")
+	}
+}
+
+func TestClaudeEffortSwitch(t *testing.T) {
+	m := claudeFixture(t)
+	model := "sonnet"
+	var id, native string
+	send := func(level string) *claudeProcess {
+		t.Helper()
+		res := claudeRequest(t, m, Request{ID: id, Prompt: "effort=" + level, Model: &model, Effort: &level}, turn.Completed)
+		row := res.Threads[0]
+		if id == "" {
+			id, native = row.ID, row.Native
+		}
+		if native == "" || row.Native != native || row.Model != model || row.Effort != level {
+			t.Fatalf("expected effort %q in %q: %+v", level, native, row)
+		}
+		return claudeChild(m, id)
+	}
+	high := send("high")
+	if send("high") != high {
+		t.Fatal("restarted a query for an unchanged effort")
+	}
+	low := send("low")
+	waitClaudeExit(t, high)
+	send("")
+	waitClaudeExit(t, low)
 }
 
 func TestClaudeReconnect(t *testing.T) {

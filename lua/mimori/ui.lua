@@ -2,11 +2,25 @@
 -- hideable buffer. A late RPC must never move the user out of another window.
 local api, fn = vim.api, vim.fn
 local client = require("mimori.client")
+local composer = require("mimori.composer")
+local layout = require("mimori.layout")
+local models = require("mimori.models")
 local profiles = require("mimori.profiles")
+local queue = require("mimori.queue")
+local input_view = require("mimori.scrollback")
 local status = require("mimori.status")
 local M = {}
 local opts, list, all, release, group, work
 local chats, drafts = {}, {}
+local header, panel, scrollback
+local function current_draft(buf)
+  buf = buf or api.nvim_get_current_buf()
+  for _, d in pairs(drafts) do
+    if d.buf == buf then
+      return d
+    end
+  end
+end
 local ns = api.nvim_create_namespace("mimori")
 local function warn(msg)
   vim.notify("Mimori: " .. msg, vim.log.levels.WARN)
@@ -42,59 +56,73 @@ local function buffer(name, ft)
   end
   return buf
 end
-local function show(buf, input)
-  local win
-  for _, w in ipairs(api.nvim_tabpage_list_wins(0)) do
-    if api.nvim_win_get_buf(w) == buf then
-      win = w
-      break
-    end
+local function hint(action, default, label)
+  if opts.keys[action] == false then
+    return ""
   end
-  if win then
-    api.nvim_set_current_win(win)
-  elseif vim.tbl_contains({ "mimori-list", "mimori", "mimori-work" }, vim.bo.filetype) and not input then
-    win = api.nvim_get_current_win()
-    api.nvim_win_set_buf(win, buf)
-  else
-    local split = input and "below" or opts.split
-    local config = { split = split }
-    if split == "below" or split == "above" then
-      config.height = input and 5 or math.max(8, math.floor(vim.o.lines * 0.42))
-    else
-      config.width = math.max(28, math.floor(vim.o.columns * 0.45))
-    end
-    win = api.nvim_open_win(buf, true, config)
-  end
+  return "  " .. (opts.keys[action] or default) .. " " .. label
+end
+local function style(win, buf)
   local wo = vim.wo[win]
   wo.wrap, wo.linebreak, wo.number, wo.relativenumber, wo.signcolumn = true, true, false, false, "no"
   wo.cursorline = vim.bo[buf].filetype == "mimori-list"
-  local function hint(action, default, label)
-    if opts.keys[action] == false then
-      return ""
-    end
-    return "  " .. (opts.keys[action] or default) .. " " .. label
-  end
   local title
-  if wo.cursorline then
+  if panel and wo.cursorline then
+    title = all and "All sessions" or "Sessions"
+  elseif panel and vim.bo[buf].filetype == "mimori-work" then
+    title = "Work"
+  elseif wo.cursorline then
     title = (all and "Mimori · All" or "Mimori")
       .. hint("new", "n", "new")
       .. hint("open", "<CR>", "open")
+      .. hint("model", "M", "model")
       .. hint("pin", "p", "pin")
       .. hint("archive", "a", "archive")
       .. hint("toggle_archived", "A", "all")
   elseif vim.bo[buf].filetype == "mimori-work" then
     title = "Mimori · Work" .. hint("refresh", "r", "refresh") .. hint("close", "q", "close")
-  elseif not input then
-    title = "Mimori"
-      .. hint("reply", "i", "reply")
-      .. hint("stop", "x", "stop")
-      .. hint("read", "m", "read")
-      .. hint("list", "<BS>", "threads")
+  elseif vim.b[buf].mimori_new then
+    api.nvim_win_call(win, function()
+      vim.opt_local.fillchars:append({ eob = " " })
+    end)
   end
   if title then
     wo.winbar = title:gsub("%%", "%%%%")
   end
+end
+local function show(buf, input, render_view)
+  local function configure(win)
+    style(win, buf)
+    if render_view then
+      render_view()
+    end
+  end
+  if panel then
+    return panel.show(buf, configure)
+  end
+  local win = layout.show(buf, input, opts.split)
+  configure(win)
   return win
+end
+local function hide()
+  local draft = current_draft()
+  if not panel then
+    if draft and draft.back then
+      return M.open(draft.back.ref, draft.back.all)
+    end
+    return layout.hide()
+  end
+  local chat = chats[vim.b.mimori_thread]
+  local row = chat and status.find(chat.ref)
+  if draft and draft.ref then
+    M.open(draft.ref)
+  elseif row and row.parent then
+    M.open(row.parent)
+  elseif draft then
+    M.open()
+  else
+    panel.close()
+  end
 end
 local function bind(buf, action, key, run, mode)
   local custom = opts.keys[action]
@@ -107,13 +135,6 @@ local function bind(buf, action, key, run, mode)
     run,
     { buffer = buf, nowait = true, silent = true, desc = "Mimori " .. action }
   )
-end
-local function hide()
-  if #api.nvim_tabpage_list_wins(0) > 1 then
-    api.nvim_win_hide(0)
-  else
-    vim.cmd("enew")
-  end
 end
 local function render(buf, lines, highlights, follow)
   if not valid(buf) then
@@ -198,7 +219,9 @@ function M.work(project)
   project = project or ""
   if not work or not valid(work.buf) then
     work = { buf = buffer("work", "mimori-work") }
-    vim.bo[work.buf].bufhidden = "wipe"
+    if not panel then
+      vim.bo[work.buf].bufhidden = "wipe"
+    end
     bind(work.buf, "close", "q", hide)
     bind(work.buf, "refresh", "r", M.refresh)
     api.nvim_create_autocmd("BufWipeout", {
@@ -216,7 +239,7 @@ function M.work(project)
   show(view.buf)
   draw_work(view)
   M.list_work(project, function(items, err)
-    if work ~= view or not visible(view.buf) then
+    if work ~= view or not valid(view.buf) then
       return
     end
     view.items = items or view.items
@@ -224,8 +247,43 @@ function M.work(project)
   end)
 end
 
+local function model_label(model, actual, effort, compact)
+  local label = model ~= "" and model or "Harness default"
+  if compact then
+    label = actual and actual ~= "" and actual or model ~= "" and model or "Default"
+  elseif actual and actual ~= "" and actual ~= model then
+    label = model == "" and actual .. " (default)" or model .. " → " .. actual
+  end
+  return effort and effort ~= "" and label .. " · " .. effort or label
+end
+
+-- Reserve space for the model even if the title is a long first message.
+local function session_bar(win, title, model)
+  local width = api.nvim_win_get_width(win)
+  if not model then
+    return status.truncate(title, width)
+  end
+  local gap = "  ·  "
+  local available = width - fn.strdisplaywidth(gap)
+  if available < 4 then
+    return status.truncate(title, width)
+  end
+  model = status.truncate(model, available - math.min(8, math.floor(available / 2)))
+  return status.truncate(title, available - fn.strdisplaywidth(model)) .. gap .. model
+end
+
+local function panel_reply(ref)
+  if panel and panel.current() then
+    local d = current_draft(panel.current())
+    if d and d.ref and (not ref or status.key(d.ref) == status.key(ref)) and visible(d.buf) then
+      return d
+    end
+  end
+end
+
 local function draw_chat(c)
-  if not visible(c.buf) then
+  local reply = panel_reply(c.ref)
+  if not reply and not visible(c.buf) then
     return
   end
   local row = status.find(c.ref)
@@ -234,15 +292,46 @@ local function draw_chat(c)
   if row then
     label, hl = status.label(row)
   end
-  local lines = { profiles.by_id[c.ref.profile].label .. "  ·  " .. label }
-  local marks = { [1] = hl }
-  if row then
-    table.insert(lines, clean(row.cwd))
-    if row.pinned then
-      lines[1] = lines[1] .. "  ★"
+  local profile = profiles.by_id[c.ref.profile]
+  local model = row and model_label(row.model, row.actual_model, row.effort, panel)
+  local bar = not panel
+    and (row and row.parent and "BTW · " or "")
+      .. (row and row.plan and "Plan · " or "")
+      .. (model or "Mimori")
+      .. hint("reply", "i", row and row.can_steer and "queue/steer" or row and row.run ~= "" and "queue" or "reply")
+      .. hint("diff", "D", "diff")
+      .. hint("terminal", "T", "terminal")
+      .. (row and row.plan and hint("implement", "I", "implement") or "")
+      .. (profile.legacy and "" or hint("model", "M", "model"))
+      .. hint("stop", "x", "stop")
+      .. hint("read", "m", "read")
+      .. hint("list", "<BS>", "threads")
+  for _, win in ipairs(fn.win_findbuf(c.buf)) do
+    local escaped = (bar or session_bar(win, row and row.title or "Loading…", model)):gsub("%%", "%%%%")
+    if vim.wo[win].winbar ~= escaped then
+      vim.wo[win].winbar = escaped
     end
-    if row.unread then
-      lines[1] = lines[1] .. "  ●"
+  end
+  local lines, marks = {}, {}
+  if not panel then
+    lines[1], marks[1] = profile.label .. "  ·  " .. label, hl
+    if row then
+      lines[1] = lines[1]
+        .. (row.plan and "  ·  Plan" or "")
+        .. "  ·  "
+        .. model
+        .. (row.pinned and "  ★" or "")
+        .. (row.unread and "  ●" or "")
+      table.insert(lines, clean(row.cwd))
+    end
+  elseif row and row.plan and not reply then
+    lines[1], marks[1] = "Plan", "MimoriMuted"
+  end
+  if row then
+    if row.parent then
+      local parent = status.find(row.parent)
+      table.insert(lines, "BTW · " .. (parent and parent.title or row.parent.id))
+      marks[#lines] = "MimoriMuted"
     end
     if row.archived then
       table.insert(lines, "Archived")
@@ -256,14 +345,20 @@ local function draw_chat(c)
     table.insert(lines, clean(d.Warning))
     marks[#lines] = "MimoriError"
   end
-  table.insert(lines, "")
+  if #lines > 0 then
+    table.insert(lines, "")
+  end
   if (d.Text or "") ~= "" then
+    local first = #lines + 1
     add_text(lines, d.Text)
-    for i, line in ipairs(lines) do
-      if i > 3 and (line == "You" or line == profiles.by_id[c.ref.profile].provider) then
+    for i = first, #lines do
+      local line = lines[i]
+      if line == "You" or line == "You · Steer" or line == profile.provider then
         marks[i] = "MimoriRole"
       end
     end
+  elseif row and row.parent and row.run == "" and not row.resumable then
+    table.insert(lines, "No BTW session to resume. Reply to retry from the parent.")
   elseif row and row.run == "" then
     table.insert(lines, "No transcript saved. Reply to resume the harness session.")
   end
@@ -274,10 +369,30 @@ local function draw_chat(c)
   if d.Draft and d.Draft ~= "" then
     table.insert(
       lines,
-      d.resumable and "Failed · reply to edit your last message"
+      row and row.resumable and "Failed · reply to edit your last message"
+        or row and row.parent and "Failed · reply to retry /btw from the parent"
         or "Failed · reply to edit your draft in a new thread"
     )
     marks[#lines] = "MimoriError"
+  end
+  if d.Queue and #d.Queue > 0 then
+    table.insert(lines, "")
+    local steer = queue.steerable(row, d.Queue[1]) and hint("steer", "<C-CR>", "steer first") or ""
+    table.insert(
+      lines,
+      (row and row.run == "" and "Queue paused" or "Queued")
+        .. " · "
+        .. #d.Queue
+        .. steer
+        .. hint("queue", "Q", "manage")
+    )
+    marks[#lines] = "MimoriWaiting"
+    for i, item in ipairs(d.Queue) do
+      table.insert(
+        lines,
+        ("%d. %s%s"):format(i, item.Plan and "[Plan] " or "", fn.strcharpart(clean(item.Prompt), 0, 100))
+      )
+    end
   end
   local pending = d.Pending or {}
   if #pending > 0 and not c.error then
@@ -293,22 +408,47 @@ local function draw_chat(c)
     local accept = opts.keys.allow == false and ""
       or (opts.keys.allow or "y") .. (question and " answer" or " allow once")
     local deny = opts.keys.deny == false and "" or (opts.keys.deny or "d") .. (question and " decline" or " deny")
-    table.insert(lines, accept .. "    " .. deny)
-    marks[#lines] = "MimoriWaiting"
+    if not reply then
+      table.insert(lines, accept .. "    " .. deny)
+      marks[#lines] = "MimoriWaiting"
+    end
   end
-  render(c.buf, lines, marks, true)
+  if #lines == 0 then
+    lines[1], marks[1] = label, hl
+  end
+  if reply then
+    local kind = reply.btw and "BTW" or row and row.run ~= "" and "Queue" or "Reply"
+    scrollback.show(reply.buf, lines, marks, kind .. (reply.plan and " · Plan" or ""))
+  else
+    render(c.buf, lines, marks, true)
+  end
 end
 function M.detail(ref, response)
+  local draft = panel_reply(ref) or drafts[status.key(ref)]
+  if draft and visible(draft.buf) then
+    header(draft)
+  end
   local c = chats[status.key(ref)]
   if not c or not valid(c.buf) then
     return
   end
-  local activity, run, metadata, resumable
+  local activity, run, metadata
   for _, s in ipairs(response.Threads or {}) do
     if s.ID == ref.id then
       activity, run = s.Activity, s.Run
-      resumable = (s.Native or "") ~= ""
-      metadata = { s.Status, s.Pinned, s.Archived, s.Unread }
+      metadata = {
+        s.Title,
+        s.Status,
+        s.Pinned,
+        s.Archived,
+        s.Unread,
+        s.Model,
+        s.ActualModel,
+        s.Effort,
+        s.Plan,
+        (s.Native or "") ~= "",
+        s.CanSteer,
+      }
       c.result = s.Result
       break
     end
@@ -319,7 +459,7 @@ function M.detail(ref, response)
     Error = response.Error,
     Warning = response.Warning,
     Draft = response.Draft,
-    resumable = resumable,
+    Queue = response.Queue,
   }
   if (response.Error or "") ~= "" then
     data.Text = c.data and c.data.Text
@@ -426,6 +566,11 @@ local function common(buf)
     M.new()
   end)
   bind(buf, "stop", "x", M.stop)
+  bind(buf, "model", "M", M.model)
+  bind(buf, "mode", "P", M.mode)
+  bind(buf, "queue", "Q", M.queue)
+  bind(buf, "diff", "D", M.diff)
+  bind(buf, "terminal", "T", M.terminal)
   bind(buf, "pin", "p", function()
     action("pin")
   end)
@@ -455,8 +600,8 @@ local function draw_list(snapshot)
           t.unread and "● " or "  ",
           t.pinned and "★ " or "  ",
           t.archived and "Archived" or label,
-          t.title,
-          profiles.by_id[t.ref.profile].label,
+          status.title(t),
+          profiles.by_id[t.ref.profile].label .. "  ·  " .. model_label(t.model, t.actual_model, t.effort),
           clean(fn.fnamemodify(t.cwd, ":~"))
         )
       )
@@ -498,6 +643,13 @@ local function sync()
       chats[k] = nil
     end
   end
+  if panel then
+    for _, d in pairs(drafts) do
+      if d.ref and visible(d.buf) then
+        refs[status.key(d.ref)] = d.ref
+      end
+    end
+  end
   status.watch(refs)
   local showing = list and visible(list.buf)
   if showing and not release then
@@ -506,6 +658,72 @@ local function sync()
     release()
     release = nil
   end
+end
+
+local function show_parent(ref)
+  local parent = chats[status.key(ref)]
+  if not parent or not valid(parent.buf) or fn.bufwinid(parent.buf) == -1 then
+    M.open(ref)
+  end
+end
+
+local function toggle()
+  if panel then
+    if not panel.toggle() then
+      M.open(nil, all)
+    else
+      sync()
+      if opts.panel.win() then
+        status.refresh()
+      end
+    end
+  elseif not layout.toggle(opts.split) then
+    M.open(nil, all)
+  end
+end
+
+function M.toggle()
+  if fn.mode():sub(1, 1) ~= "i" then
+    return toggle()
+  end
+  -- :stopinsert moves the cursor one character left after the mapping
+  -- returns. Finish leaving Insert mode before switching windows.
+  local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  vim.cmd.stopinsert()
+  vim.schedule(function()
+    if api.nvim_get_current_win() == win and api.nvim_get_current_buf() == buf then
+      toggle()
+    end
+  end)
+end
+
+local function chat_for(ref)
+  local k = status.key(ref)
+  local c = chats[k]
+  if not c or not valid(c.buf) then
+    c = { buf = buffer("chat/" .. k, "mimori"), ref = vim.deepcopy(ref) }
+    vim.b[c.buf].mimori_thread = k
+    chats[k] = c
+    common(c.buf)
+    bind(c.buf, "steer", "<C-CR>", M.steer)
+    bind(c.buf, "reply", "i", function()
+      M.reply()
+    end)
+    bind(c.buf, "implement", "I", M.implement)
+    bind(c.buf, "quote", "<CR>", function()
+      M.quote(c.ref)
+    end, "x")
+    bind(c.buf, "list", "<BS>", function()
+      M.open()
+    end)
+    bind(c.buf, "allow", "y", function()
+      decide(c, true)
+    end)
+    bind(c.buf, "deny", "d", function()
+      decide(c, false)
+    end)
+  end
+  return c
 end
 
 function M.open(ref, include_archived)
@@ -533,25 +751,8 @@ function M.open(ref, include_archived)
     warn("Unknown profile or thread")
     return
   end
-  local k = status.key(ref)
-  local c = chats[k]
-  if not c or not valid(c.buf) then
-    c = { buf = buffer("chat/" .. k, "mimori"), ref = vim.deepcopy(ref) }
-    chats[k] = c
-    common(c.buf)
-    bind(c.buf, "reply", "i", function()
-      M.reply()
-    end)
-    bind(c.buf, "list", "<BS>", function()
-      M.open()
-    end)
-    bind(c.buf, "allow", "y", function()
-      decide(c, true)
-    end)
-    bind(c.buf, "deny", "d", function()
-      decide(c, false)
-    end)
-  else
+  local c = chat_for(ref)
+  if not panel then
     -- Return to the exact conversation, even from a sidebar in another tab.
     -- Directory names and titles are not unique across sessions.
     local wins = fn.win_findbuf(c.buf)
@@ -563,26 +764,85 @@ function M.open(ref, include_archived)
       api.nvim_set_current_win(wins[1])
     end
   end
-  show(c.buf)
-  draw_chat(c)
+  local row = status.find(ref)
+  local parent = row and row.parent and status.find(row.parent)
+  if parent and not parent.parent then
+    if not panel then
+      show_parent(parent.ref)
+    end
+    vim.b[c.buf].mimori_parent = status.key(parent.ref)
+  end
+  show(c.buf, false, function()
+    draw_chat(c)
+  end)
   sync()
   status.request(c.ref, { Op = "list" })
 end
 
-local function header(d)
+local function set_profile(d, profile, retry)
+  d.profile, d.picker = profile, nil
+  d.plan = d.plan or false
+  if not profile then
+    return
+  end
+  if d.ref then
+    local row = status.find(d.ref)
+    d.model, d.previous_model = row.model, row.model
+    d.effort, d.previous_effort = row.effort, row.effort
+    d.plan, d.previous_plan = row.plan, row.plan
+  elseif retry then
+    d.model, d.effort = retry.model, retry.effort
+    d.plan = retry.plan
+  else
+    local err
+    d.model, err, d.effort = models.preferred(profile)
+    if err then
+      warn(err)
+    end
+  end
+end
+
+header = function(d)
   if not valid(d.buf) then
     return
   end
-  local text = (d.ref and "Reply" or "New thread")
-    .. "  ·  "
-    .. (d.profile and d.profile.label or "Choose harness")
-    .. "  ·  "
-    .. clean(d.cwd)
   local target = d.ref and status.find(d.ref)
-  if target then
+  local kind = d.btw and "BTW" or target and target.parent and "BTW reply" or d.ref and "Reply" or "New thread"
+  local active = target and not d.btw and target.run ~= ""
+  local actions = ""
+  if active then
+    actions = hint("submit", "<C-s>", "queue")
+    if
+      target.can_steer
+      and target.run == d.steer_run
+      and target.model == d.model
+      and target.effort == d.effort
+      and target.plan == d.plan
+    then
+      actions = actions .. hint("steer", "<C-CR>", "steer")
+    end
+  end
+  local summary = d.profile and d.profile.label or "Choose harness"
+  local model
+  if d.profile then
+    local actual = target and target.model == d.model and target.actual_model
+    model = d.model and model_label(d.model, actual, d.effort, panel) or "Choose model"
+    summary = summary .. "  ·  " .. model
+  end
+  local text = (active and "Queue" or kind) .. actions .. (d.plan and "  ·  Plan" or "") .. "  ·  " .. summary
+  if d.profile and not d.profile.legacy then
+    text = text .. (d.picker and "  ·  Loading models…" or "  ·  / commands  @ file")
+  end
+  if target and not target.parent and not d.btw and not d.profile.legacy then
+    text = text .. "  ·  /btw"
+  end
+  text = text .. "  ·  " .. clean(d.cwd)
+  if d.title then
+    text = text .. "  ·  " .. d.title
+  elseif target then
     text = text .. "  ·  " .. target.title
   end
-  if opts.keys.submit ~= false then
+  if not active and opts.keys.submit ~= false then
     text = text .. "  ·  " .. (opts.keys.submit or "<C-s>") .. " send"
   end
   if not d.ref and opts.keys.profile ~= false then
@@ -590,15 +850,214 @@ local function header(d)
   end
   vim.b[d.buf].mimori_header = text
   for _, w in ipairs(fn.win_findbuf(d.buf)) do
-    vim.wo[w].winbar = text:gsub("%%", "%%%%")
+    local bar = text
+    if panel then
+      local title = d.title or (d.btw and "New BTW") or (target and target.title) or "New session"
+      bar = session_bar(w, title, model)
+    elseif not d.ref then
+      local path = clean(fn.fnamemodify(d.cwd, ":~"))
+      local prefix = (d.title or "Mimori") .. "  ·  "
+      bar = prefix .. (fn.strdisplaywidth(prefix .. path) > api.nvim_win_get_width(w) and fn.pathshorten(path) or path)
+    end
+    bar = bar:gsub("%%", "%%%%")
+    if vim.wo[w].winbar ~= bar then
+      vim.wo[w].winbar = bar
+    end
+    if not d.ref then
+      local hints = { hint("submit", "<C-s>", "send") }
+      if d.profile and not d.profile.legacy then
+        table.insert(hints, "  / commands")
+        table.insert(hints, "  @ file")
+      end
+      table.insert(hints, hint("profile", "H", "harness"))
+      d.form = {
+        label = d.plan and "New thread · Plan" or kind,
+        summary = d.picker and "Loading models…" or summary,
+        actions = hints,
+      }
+      input_view.center(w, d.buf, d.form)
+    end
   end
 end
-local function submit(d)
-  if d.busy then
+
+-- A fork takes a snapshot of its parent even while the parent is busy.
+local function unavailable(d, row)
+  return not row or row.stale or row.archived or (not d.btw and row.status == "stopping")
+end
+
+local function continue_input(d)
+  local source = api.nvim_get_current_win()
+  vim.schedule(function()
+    if api.nvim_get_current_win() == source and api.nvim_get_current_buf() == d.buf and not d.busy then
+      vim.cmd("startinsert!")
+    end
+  end)
+end
+
+-- A BTW draft references its parent until the first send. Naming it must
+-- never rename that parent, even when the parent is running.
+local function rename(name, resume_insert)
+  local d = current_draft()
+  local fresh = d and (not d.ref or d.btw)
+  local ref = d and d.ref or selected()
+  local row = not fresh and ref and status.find(ref)
+  if not fresh and (not row or row.stale) then
+    return warn("Select a session or open a new draft")
+  end
+  local previous = fresh and (d.title or "") or row.title
+  local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+  local function apply(value)
+    if api.nvim_get_current_win() ~= win or api.nvim_get_current_buf() ~= buf then
+      return
+    end
+    if d then
+      if current_draft() ~= d or d.busy or d.picker then
+        return
+      end
+      if resume_insert then
+        continue_input(d)
+      end
+    elseif not vim.deep_equal(selected(), ref) then
+      return
+    end
+    if value == nil then
+      return
+    end
+    local title = fn.trim(value)
+    if
+      title == ""
+      or fn.strchars(title) > 72
+      or value:find("%c")
+      or value:find("\194[\128-\159]")
+      or value:find("\226\128[\168\169]")
+    then
+      return warn("Expected a single-line name of 1–72 characters")
+    end
+    if fresh then
+      d.title = title
+      header(d)
+    elseif title ~= previous then
+      status.request(ref, { Op = "rename", Title = title, PreviousTitle = previous })
+    end
+  end
+  if not name or name == "" then
+    vim.ui.input({ prompt = "Session name: ", default = previous }, apply)
+  else
+    apply(name)
+  end
+end
+
+function M.rename(name)
+  rename(name)
+end
+
+-- A model change is staged in a draft and only affects its thread on send.
+-- Never retarget an outstanding picker after a tab or harness change.
+local function pick_model(id, resume_insert)
+  local ref = selected()
+  if ref then
+    local row = status.find(ref)
+    if not row or row.stale or row.archived or profiles.by_id[ref.profile].legacy then
+      warn("Choose an available Codex or Claude Code thread")
+      return
+    end
+    M.reply(nil, ref)
+    vim.cmd("stopinsert")
+  end
+  local buf = api.nvim_get_current_buf()
+  local d = current_draft()
+  if not d then
+    warn("Use :MimoriNew or open a thread before choosing a model")
+    return
+  end
+  if not d.profile or d.profile.legacy or d.busy then
+    warn("Choose a harness in an idle draft first")
+    return
+  end
+  local row = d.ref and status.find(d.ref)
+  if d.ref and unavailable(d, row) then
+    warn("Thread unavailable, busy or archived. Draft retained.")
+    return
+  end
+  local previous, previous_effort = row and row.model, row and row.effort
+  local ticket, source = {}, api.nvim_get_current_win()
+  d.picker = ticket
+  header(d)
+  local function alive()
+    if drafts[d.key] ~= d or d.picker ~= ticket then
+      return false
+    end
+    if api.nvim_get_current_win() ~= source or api.nvim_get_current_buf() ~= buf then
+      d.picker = nil
+      header(d)
+      return false
+    end
+    if d.ref then
+      local latest = status.find(d.ref)
+      if unavailable(d, latest) or latest.model ~= previous or latest.effort ~= previous_effort then
+        d.picker = nil
+        header(d)
+        warn("Thread changed. Choose a model again.")
+        return false
+      end
+    end
+    return true
+  end
+  models.choose(d, row, id, alive, function(model, err, effort)
+    d.picker = nil
+    if err then
+      warn(err)
+    elseif model then
+      d.model, d.previous_model = model, previous
+      d.effort, d.previous_effort = effort, previous_effort
+    end
+    header(d)
+    if resume_insert then
+      continue_input(d)
+    end
+  end)
+end
+
+function M.model(id)
+  pick_model(id, false)
+end
+
+function M.mode(mode)
+  local ref = selected()
+  if ref then
+    M.reply(nil, ref)
+  end
+  local d = current_draft()
+  if not d or d.picker or d.busy or not d.profile or d.profile.legacy then
+    return warn("Choose a Codex or Claude Code draft first")
+  end
+  local t = d.ref and status.find(d.ref)
+  if d.ref and unavailable(d, t) then
+    return warn("Thread unavailable. Draft retained.")
+  end
+  if not mode or mode == "" then
+    mode = d.plan and "default" or "plan"
+  end
+  if mode ~= "default" and mode ~= "plan" then
+    return warn("Choose plan or default")
+  end
+  d.plan, d.previous_plan = mode == "plan", t and t.plan
+  header(d)
+  if panel and d.ref then
+    draw_chat(chat_for(d.ref))
+  end
+end
+
+local function send(d, steer)
+  if d.busy or d.picker then
     return
   end
   if not d.profile then
     M.profile()
+    return
+  end
+  if not d.model then
+    warn("Choose a model with :MimoriModel before sending")
     return
   end
   local text = table.concat(api.nvim_buf_get_lines(d.buf, 0, -1, false), "\n")
@@ -606,89 +1065,351 @@ local function submit(d)
     warn("Enter 1–65536 bytes")
     return
   end
+  local t = d.ref and status.find(d.ref)
+  if steer then
+    if d.btw or not t or not t.can_steer then
+      return warn("Steer needs a running turn with no pending requests. Draft retained.")
+    end
+    if t.run ~= d.steer_run then
+      return warn("Turn changed. Reopen the reply to steer the current turn.")
+    end
+    if t.model ~= d.model or t.effort ~= d.effort or t.plan ~= d.plan then
+      return warn("Steer uses the running model, effort and mode. Queue changes for the next turn.")
+    end
+  end
   if d.ref then
-    local t = status.find(d.ref)
-    if not t or t.stale or t.run ~= "" or t.archived then
+    if unavailable(d, t) then
       warn("Thread unavailable, busy or archived. Draft retained.")
+      return
+    end
+    if t.plan ~= d.previous_plan then
+      return warn("Thread mode changed. Use :MimoriMode plan or default to confirm.")
+    end
+    if not d.btw and t.run == "" and t.queued > 0 then
+      return warn("Queue paused. Use :MimoriQueue before sending.")
+    end
+    if t.model ~= d.previous_model or t.effort ~= d.previous_effort then
+      warn("Thread model or effort changed. Use :MimoriModel to confirm this reply.")
       return
     end
   end
   local win = api.nvim_get_current_win()
-  d.busy = true
+  d.busy, d.picker = true, nil
   vim.bo[d.buf].modifiable = false
-  status.request(
-    d.ref or { profile = d.profile.id },
-    { Op = "send", Cwd = d.cwd, Prompt = text, History = opts.history },
-    function(result, err)
-      -- This draft may have been wiped and replaced while the RPC was in flight.
-      if drafts[d.key] ~= d then
-        return
-      end
-      d.busy = false
-      if err or not result.ID or result.ID == "" then
-        if valid(d.buf) then
-          vim.bo[d.buf].modifiable = true
-        end
-        return
-      end
-      drafts[d.key] = nil
-      local focus = api.nvim_get_current_win() == win and api.nvim_get_current_buf() == d.buf
-      if focus then
-        vim.cmd("stopinsert")
-      end
+  local req = { Op = d.btw and "btw" or "send", Cwd = d.cwd, Prompt = text, History = opts.history, Title = d.title }
+  if t and t.run ~= "" and not d.btw then
+    req.Op, req.Run = steer and "steer" or "queue", t.run
+  end
+  if not d.profile.legacy then
+    req.Plan, req.PreviousPlan = d.plan, d.previous_plan
+    req.Model, req.PreviousModel = d.model, d.previous_model
+    req.Effort, req.PreviousEffort = d.effort, d.previous_effort
+  end
+  status.request(d.ref or { profile = d.profile.id }, req, function(result, err)
+    -- This draft may have been wiped and replaced while the RPC was in flight.
+    if drafts[d.key] ~= d then
+      return
+    end
+    d.busy = false
+    if err or not result.ID or result.ID == "" then
       if valid(d.buf) then
-        api.nvim_buf_delete(d.buf, { force = true })
+        vim.bo[d.buf].modifiable = true
       end
+      return
+    end
+    drafts[d.key] = nil
+    local focus = api.nvim_get_current_win() == win and api.nvim_get_current_buf() == d.buf
+    local ref = { profile = d.profile.id, id = result.ID }
+    local reuse = opts.split == "tab" or d.btw or not d.ref
+    if panel then
       if focus then
-        M.open({ profile = d.profile.id, id = result.ID })
+        vim.cmd.stopinsert()
+      end
+      panel.sent(d.buf, function()
+        M.open(ref)
+      end)
+    elseif focus then
+      vim.cmd("stopinsert")
+      -- Reuse the session window before deleting the new draft.
+      if reuse then
+        M.open(ref)
       end
     end
-  )
+    if valid(d.buf) then
+      api.nvim_buf_delete(d.buf, { force = true })
+    end
+    if not panel and focus and not reuse then
+      M.open(ref)
+    end
+  end)
 end
-local function compose(ref, profile, text, cwd, tab, source, draft_key)
-  local key = draft_key or (ref and status.key(ref) or ("new/" .. tab))
+
+function M.steer()
+  local d = current_draft()
+  if d then
+    if not d.ref or d.btw then
+      return warn("Open a reply to steer a running turn")
+    end
+    local commands = composer.commands(d.buf)
+    if next(commands) then
+      return warn("Run or remove the slash command before steering")
+    end
+    return send(d, true)
+  end
+  -- Use the exact message and run displayed, never a newly fetched head.
+  local ref = selected()
+  local c = ref and chats[status.key(ref)]
+  local row = ref and status.find(ref)
+  local first = c and c.data and c.data.Queue and c.data.Queue[1]
+  if not c or c.buf ~= api.nvim_get_current_buf() or not queue.steerable(row, first) or c.run ~= row.run then
+    return warn("Open a reply or select an eligible queued message with :MimoriQueue")
+  end
+  status.request(ref, { Op = "steer-queued", Run = c.run, Decision = first.ID })
+end
+
+local compose
+local function empty_draft(d)
+  return not d.busy
+    and not d.picker
+    and api.nvim_buf_line_count(d.buf) == 1
+    and api.nvim_buf_get_lines(d.buf, 0, 1, false)[1] == ""
+end
+
+local function btw(d, question, keep_line)
+  local t = d.ref and status.find(d.ref)
+  if not t or t.stale or t.archived or t.parent or d.btw or d.profile.legacy then
+    warn("Use /btw in a reply to an open Codex or Claude Code main thread")
+    return
+  end
+  local key = "btw/" .. status.key(d.ref)
+  local previous = drafts[key]
+  if previous and valid(previous.buf) and question ~= "" and not empty_draft(previous) then
+    warn("A BTW draft already exists. Use /btw on its own to reopen it.")
+    return
+  end
+  vim.cmd("stopinsert")
+  if not keep_line then
+    local line = api.nvim_win_get_cursor(0)[1]
+    api.nvim_buf_set_lines(d.buf, line - 1, line, false, {})
+  end
+  if not panel then
+    show_parent(d.ref)
+    if api.nvim_get_current_buf() == d.buf and empty_draft(d) then
+      layout.hide()
+    end
+  end
+  local draft = compose(d.ref, d.profile, question, t.cwd, { key = key, btw = true })
+  if question ~= "" then
+    send(draft)
+  end
+end
+
+local function dispatch(d, cmd, arg, keep_line)
+  if cmd == "/btw" then
+    return btw(d, arg, keep_line)
+  end
+  local insert = api.nvim_get_mode().mode:sub(1, 1) == "i"
+  local line = api.nvim_win_get_cursor(0)[1]
+  local mode = cmd == "/plan" or cmd == "/default"
+  if mode and (not d.profile or d.profile.legacy) then
+    return warn("Choose Codex or Claude Code before changing mode")
+  end
+  if mode and d.ref and unavailable(d, status.find(d.ref)) then
+    return warn("Thread unavailable. Draft retained.")
+  end
+  vim.cmd("stopinsert")
+  if not keep_line then
+    api.nvim_buf_set_lines(d.buf, line - 1, line, false, mode and arg ~= "" and { arg } or {})
+    if mode and arg ~= "" then
+      api.nvim_win_set_cursor(0, { line, #arg })
+    end
+  end
+  if cmd == "/" then
+    M.commands()
+  elseif cmd == "/model" then
+    pick_model(arg, insert)
+  elseif cmd == "/name" or cmd == "/rename" then
+    rename(arg, insert)
+  elseif mode then
+    M.mode(cmd:sub(2))
+    if insert then
+      continue_input(d)
+    end
+  elseif cmd == "/file" then
+    composer.file(d)
+  elseif cmd == "/diff" then
+    M.diff()
+  elseif cmd == "/terminal" then
+    M.terminal()
+  elseif cmd == "/queue" then
+    M.queue()
+  end
+end
+
+local function submit(d, insert_enter)
+  local commands = composer.commands(d.buf)
+  local command = commands[api.nvim_win_get_cursor(0)[1]]
+  local cmd, arg = command and command[1], command and command[2]
+  local popup = insert_enter and fn.pumvisible() ~= 0
+  if popup and fn.complete_info().selected >= 0 then
+    local item = fn.complete_info({ "completed" }).completed or {}
+    if item.user_data == "mimori-command" then
+      cmd, arg = composer.command(item.word)
+    else
+      api.nvim_feedkeys(vim.keycode(item.user_data == "mimori-file" and "<C-y> " or "<C-y>"), "in", false)
+      return
+    end
+  end
+  if insert_enter and (not cmd or opts.keys["slash_" .. cmd:sub(2)] == false) then
+    api.nvim_feedkeys(vim.keycode(popup and "<C-e><CR>" or "<CR>"), "in", false)
+    return
+  end
+  if d.busy or d.picker then
+    return
+  end
+  if cmd then
+    return dispatch(d, cmd, arg)
+  end
+  -- A paste or an unmapped Enter can leave the cursor on another line.
+  for _, entry in pairs(commands) do
+    local other = entry[1]
+    if other and other ~= "/" then
+      warn("Place the cursor on the " .. other .. " line before sending")
+      return
+    end
+  end
+  send(d)
+end
+
+compose = function(ref, profile, text, cwd, options)
+  options = options or {}
+  local key = options.key or status.key(ref)
   local d = drafts[key]
   if not d or not valid(d.buf) then
-    d = { key = key, ref = ref, profile = profile, cwd = cwd, buf = buffer("draft/" .. key, "mimori-input") }
+    d = { key = key, ref = ref, btw = options.btw, cwd = cwd, buf = buffer("draft/" .. key, "mimori-input") }
+    if ref then
+      local parent = d.btw and ref or status.find(ref).parent
+      if parent then
+        vim.b[d.buf].mimori_parent = status.key(parent)
+      end
+      if not d.btw then
+        vim.b[d.buf].mimori_thread = status.key(ref)
+      end
+    end
+    set_profile(d, profile, options.retry)
     drafts[key] = d
+    if opts.completion ~= false then
+      composer.attach(d, group)
+    end
+    if scrollback and ref then
+      bind(d.buf, "history_up", "<PageUp>", function()
+        scrollback.draw(-1)
+      end, { "n", "i" })
+      bind(d.buf, "history_down", "<PageDown>", function()
+        scrollback.draw(1)
+      end, { "n", "i" })
+    end
+    bind(d.buf, "mode", "P", M.mode)
+    bind(d.buf, "commands", "?", M.commands)
+    bind(d.buf, "diff", "D", M.diff)
+    bind(d.buf, "terminal", "T", M.terminal)
+    bind(d.buf, "queue", "Q", M.queue)
+    if ref and not d.btw and not profile.legacy then
+      bind(d.buf, "steer", "<C-CR>", M.steer, { "n", "i" })
+    end
     bind(d.buf, "send", "<CR>", function()
       submit(d)
     end)
     bind(d.buf, "submit", "<C-s>", function()
       submit(d)
     end, { "n", "i" })
+    -- Keep Enter unmapped for users who opted out before /btw was added.
+    if (opts.keys.slash_model ~= false or opts.keys.slash_btw) and (opts.keys.submit or ""):lower() ~= "<cr>" then
+      -- An expression map may run before preceding typed characters land.
+      vim.keymap.set("i", "<CR>", function()
+        submit(d, true)
+      end, { buffer = d.buf, silent = true, desc = "Mimori slash command or newline" })
+    end
     bind(d.buf, "close", "q", hide)
+    bind(d.buf, "model", "M", M.model)
     if not ref then
+      vim.b[d.buf].mimori_new = true
       bind(d.buf, "profile", "H", M.profile)
+      api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP" }, {
+        group = group,
+        buffer = d.buf,
+        callback = function()
+          if d.form and api.nvim_get_current_buf() == d.buf then
+            input_view.center(api.nvim_get_current_win(), d.buf, d.form)
+          end
+        end,
+      })
     end
-    if text and text ~= "" then
-      api.nvim_buf_set_lines(d.buf, 0, -1, false, vim.split(text, "\n", { plain = true }))
-    end
-  elseif text and text ~= "" then
-    warn("Existing draft kept. Clear it before replacing its text.")
   end
-  if tab ~= api.nvim_get_current_tabpage() or (source and source ~= api.nvim_get_current_win()) then
-    warn("Draft retained in the original tab. Use :MimoriNew to return.")
+  if text and text ~= "" then
+    if empty_draft(d) then
+      api.nvim_buf_set_lines(d.buf, 0, -1, false, vim.split(text, "\n", { plain = true }))
+    else
+      warn("Existing draft kept. Clear it before replacing its text.")
+    end
+  end
+  if
+    options.source
+    and (
+      options.source ~= api.nvim_get_current_win()
+      or options.source_buf ~= api.nvim_get_current_buf()
+      or (panel and options.session ~= panel.current())
+    )
+  then
+    warn("Draft retained. Use :MimoriNew in the original tab to return.")
     return
   end
-  show(d.buf, true)
-  header(d)
+  if options.hidden then
+    return d
+  end
+  local row = ref and status.find(ref)
+  d.steer_run = row and row.run
+  if not panel and not ref and api.nvim_get_current_buf() ~= d.buf then
+    local chat = chats[vim.b.mimori_thread]
+    d.back = chat and { ref = chat.ref }
+    if list and list.buf == api.nvim_get_current_buf() then
+      d.back = { all = all }
+    end
+  end
+  show(d.buf, ref ~= nil, function()
+    header(d)
+    if scrollback and ref then
+      -- Replies can be started directly from the list, before the chat
+      -- has ever been displayed or its transcript fetched.
+      local chat = chat_for(ref)
+      draw_chat(chat)
+      if not chat.data then
+        status.request(ref, { Op = "list" })
+      end
+    end
+  end)
   vim.cmd("startinsert!")
+  return d
 end
 
 function M.new(text)
-  local tab, cwd = api.nvim_get_current_tabpage(), fn.getcwd()
-  local source = api.nvim_get_current_win()
-  local d = drafts["new/" .. tab]
+  local cwd = fn.getcwd()
+  local options = {
+    key = layout.new_key(),
+    source = api.nvim_get_current_win(),
+    source_buf = api.nvim_get_current_buf(),
+    session = panel and panel.current(),
+  }
+  local d = drafts[options.key]
   if d and valid(d.buf) then
-    compose(nil, d.profile, text, cwd, tab)
+    compose(nil, d.profile, text, cwd, options)
     return
   end
   profiles.choose(false, function(profile, err)
     if err then
       warn(err)
     end
-    compose(nil, profile, text, cwd, tab, source)
+    compose(nil, profile, text, cwd, options)
   end)
 end
 function M.reply(text, target)
@@ -699,21 +1420,166 @@ function M.reply(text, target)
     return
   end
   local c = chats[status.key(ref)]
+  if t.parent and (not c or not valid(c.buf) or fn.bufwinid(c.buf) == -1) then
+    M.open(ref)
+    c = chats[status.key(ref)]
+  end
   local data = c and c.data
   local profile = profiles.by_id[ref.profile]
-  if data and data.Draft and t.status == "failed" and c.run == t.run and (c.result or "") == t.result then
-    if not text or text == "" then
-      text = data.Draft
-    end
-    if not data.resumable then
-      if profile.legacy then
-        profile = nil
-      end
-      compose(nil, profile, text, t.cwd, api.nvim_get_current_tabpage(), nil, "retry/" .. status.key(ref))
+  local retry = t.status == "failed" or (t.parent and t.status == "disconnected")
+  local failed = data and data.Draft and retry and c.run == t.run and (c.result or "") == t.result
+  if failed and (not text or text == "") then
+    text = data.Draft
+  end
+  if t.parent and t.run == "" and not t.resumable then
+    local parent = status.find(t.parent)
+    if not parent or parent.stale or parent.archived or t.archived then
+      warn("Reopen the parent thread to retry /btw")
       return
     end
+    warn("No session to resume. Send to start a new /btw from the parent.")
+    compose(t.parent, profile, text, t.cwd, { key = "btw/" .. status.key(t.parent), btw = true })
+    return
   end
-  compose(ref, profile, text, t.cwd, api.nvim_get_current_tabpage())
+  if failed and not t.resumable then
+    if profile.legacy then
+      profile = nil
+    end
+    compose(nil, profile, text, t.cwd, { key = "retry/" .. status.key(t.ref), retry = t })
+    return
+  end
+  compose(ref, profile, text, t.cwd)
+end
+
+local function reply_draft(ref)
+  local d = current_draft()
+  if ref and not d then
+    M.reply(nil, ref)
+    d = current_draft()
+  end
+  if d and not d.busy and not d.picker and (not ref or d.key == status.key(ref)) then
+    return d
+  end
+end
+
+function M.commands()
+  local d = reply_draft(selected())
+  if not d then
+    return warn("Open an editable draft first")
+  end
+  vim.cmd("stopinsert")
+  composer.menu(d, function(cmd)
+    dispatch(d, cmd, "", true)
+  end)
+end
+
+function M.file()
+  local d = reply_draft(selected())
+  if not d then
+    return warn("Open an editable draft first")
+  end
+  vim.cmd("stopinsert")
+  composer.file(d)
+end
+
+function M.implement()
+  local ref = selected()
+  local t = ref and status.find(ref)
+  if not t or not t.plan or t.status ~= "completed" or t.stale or t.archived or t.queued > 0 then
+    return warn("Select a completed plan first")
+  end
+  local d = reply_draft(ref)
+  if not d or not empty_draft(d) then
+    return warn("Existing draft kept. Use /default to switch modes.")
+  end
+  M.mode("default")
+  api.nvim_buf_set_lines(d.buf, 0, -1, false, { "Implement the plan above." })
+  vim.cmd("startinsert!")
+end
+
+local function append(d, text)
+  if not d or not valid(d.buf) or d.busy or d.picker then
+    return warn("Draft unavailable")
+  end
+  local body = table.concat(api.nvim_buf_get_lines(d.buf, 0, -1, false), "\n")
+  local combined = body == "" and text or body .. "\n\n" .. text
+  if #combined > 65536 then
+    return warn("Select a smaller excerpt. Draft retained.")
+  end
+  local lines = vim.split(combined, "\n", { plain = true })
+  api.nvim_buf_set_lines(d.buf, 0, -1, false, lines)
+  api.nvim_win_set_cursor(0, { #lines, #lines[#lines] })
+  vim.cmd("startinsert!")
+end
+
+function M.quote(ref)
+  local region = fn.getregion(fn.getpos("v"), fn.getpos("."), { type = fn.mode() })
+  vim.cmd("normal! " .. vim.keycode("<Esc>"))
+  local text = "> " .. table.concat(region, "\n> ") .. "\n\n"
+  append(reply_draft(ref), text)
+end
+
+local function workspace(module)
+  local d, ref = current_draft(), selected()
+  local t = ref and status.find(ref)
+  if not d and not t then
+    return warn("Select a thread or draft first")
+  end
+  local source = api.nvim_get_current_buf()
+  vim.cmd("stopinsert")
+  require("mimori." .. module).open({
+    panel = panel and panel.workspace(),
+    cwd = d and d.cwd or t.cwd,
+    key = d and d.key or status.key(ref),
+    keys = opts.keys,
+    add = function(text)
+      if api.nvim_get_current_buf() ~= source or (d and drafts[d.key] ~= d) then
+        return warn("Original draft or conversation unavailable")
+      end
+      if ref then
+        M.open(ref)
+      end
+      append(d or reply_draft(ref), text .. "\n\n")
+    end,
+  })
+end
+function M.diff()
+  workspace("changes")
+end
+function M.terminal()
+  workspace("terminal")
+end
+
+function M.queue()
+  local d = current_draft()
+  local ref = selected() or (d and not d.btw and d.ref)
+  if not ref then
+    return warn("Open a thread to manage its queue")
+  end
+  vim.cmd("stopinsert")
+  local key = status.key(ref)
+  local function can_edit()
+    local draft = drafts[key]
+    return not draft or not valid(draft.buf) or empty_draft(draft)
+  end
+  queue.open(ref, can_edit, function(item, focus)
+    local t = status.find(ref)
+    -- A successful removal is final. Preserve the text even if focus
+    -- changed or the user started typing during the round trip.
+    if not can_edit() or not t then
+      local recovered = buffer("recovered/" .. item.ID, "mimori-recovered")
+      render(recovered, vim.split(item.Prompt, "\n", { plain = true }), {})
+      warn(("Draft changed. Recover your removed message with :sbuffer %d"):format(recovered))
+      return
+    end
+    local draft = compose(ref, profiles.by_id[ref.profile], item.Prompt, t.cwd, { hidden = not focus })
+    draft.model, draft.effort, draft.plan = item.Model, item.Effort, item.Plan
+    draft.previous_model, draft.previous_effort, draft.previous_plan = t.model, t.effort, t.plan
+    header(draft)
+    if panel and focus then
+      draw_chat(chat_for(ref))
+    end
+  end)
 end
 
 function M.reply_selection(text, first, last)
@@ -724,12 +1590,16 @@ function M.reply_selection(text, first, last)
     return
   end
   local target
-  for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+  local windows = panel and { opts.panel.win() } or layout.session_windows()
+  for _, win in ipairs(windows) do
     local buf = api.nvim_win_get_buf(win)
+    if panel and vim.bo[buf].filetype == "mimori-input" then
+      target = chats[vim.b[buf].mimori_thread]
+    end
     for _, c in pairs(chats) do
       if buf == c.buf then
         if target and target ~= c then
-          warn("Leave only the intended conversation visible in this tab")
+          warn("Leave only the intended conversation open in Mimori")
           return
         end
         target = c
@@ -738,7 +1608,7 @@ function M.reply_selection(text, first, last)
   end
   local t = target and status.find(target.ref)
   if not t or t.stale or t.archived then
-    warn("Open the intended conversation in this tab first")
+    warn("Open the intended conversation from this tab first")
     return
   end
   local root = vim.uv.fs_realpath(t.cwd)
@@ -747,7 +1617,7 @@ function M.reply_selection(text, first, last)
     warn("Selection is outside the thread's working directory")
     return
   end
-  M.reply(("%s:%d-%d\n%s"):format(clean(relative), first, last, text), target.ref)
+  append(reply_draft(target.ref), ("%s:%d-%d\n%s"):format(clean(relative), first, last, text))
 end
 function M.profile()
   local buf = api.nvim_get_current_buf()
@@ -760,7 +1630,7 @@ function M.profile()
     end
     for _, d in pairs(drafts) do
       if d.buf == buf and not d.ref and not d.busy then
-        d.profile = p
+        set_profile(d, p)
         header(d)
         return
       end
@@ -782,6 +1652,28 @@ function M.setup(config)
   M.close()
   opts = config
   group = api.nvim_create_augroup("MimoriUI", { clear = true })
+  panel = opts.panel and require("mimori.panel").new(opts.panel, group)
+  scrollback = panel and input_view.new(opts.panel, group)
+  api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = group,
+    callback = function()
+      for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
+        local buf = api.nvim_win_get_buf(win)
+        local d = vim.bo[buf].filetype == "mimori-input" and current_draft(buf)
+        if d and (not d.ref or panel) then
+          header(d)
+          if d.ref then
+            scrollback.draw()
+          end
+        elseif panel and vim.bo[buf].filetype == "mimori" then
+          local chat = chats[vim.b[buf].mimori_thread]
+          if chat then
+            draw_chat(chat)
+          end
+        end
+      end
+    end,
+  })
   api.nvim_create_autocmd({ "BufWinEnter", "BufWinLeave", "WinClosed", "TabEnter" }, {
     group = group,
     callback = function()

@@ -45,6 +45,194 @@ func TestListBeforeSelection(t *testing.T) {
 	}
 }
 
+func TestAutomaticThreadTitle(t *testing.T) {
+	m := claudeFixture(t)
+	first := claudeRequest(t, m, Request{Prompt: "  調査\n　 \t" + strings.Repeat("あ", 80)}, turn.Completed)
+	next := claudeRequest(t, m, Request{ID: first.ID, Prompt: "follow up"}, turn.Completed)
+	if want := "調査 " + strings.Repeat("あ", 69); first.Threads[0].Title != want || next.Threads[0].Title != want {
+		t.Fatal(first.Threads, next.Threads)
+	}
+}
+
+func TestNamedThreadsAndLiveRename(t *testing.T) {
+	m := claudeFixture(t)
+	title, model, effort, plan := "　調査  A ", "sonnet", "high", true
+	pending := claudeRequest(t, m, Request{Op: "send-named", Title: &title, Prompt: "approve",
+		Model: &model, Effort: &effort, Plan: &plan}, turn.Waiting)
+	parent := pending.Threads[0]
+	if parent.Title != "調査  A" || parent.Model != model || parent.Effort != effort || !parent.Plan {
+		t.Fatal(parent)
+	}
+	renamed := strings.Repeat("界", 72)
+	got := m.handle(Request{Op: "rename", Provider: m.provider, ID: parent.ID, PreviousTitle: &parent.Title, Title: &renamed})
+	parent.Title = renamed
+	if got.Error != "" || got.ID != parent.ID || got.Threads[0] != parent || got.Text != pending.Text ||
+		len(got.Pending) != 1 || got.Pending[0].ID != pending.Pending[0].ID {
+		t.Fatal("renaming changed the pending turn", got)
+	}
+	side := "別の質問"
+	child := claudeRequest(t, m, Request{Op: "btw-named", ID: parent.ID, Title: &side, Prompt: "fork"}, turn.Completed)
+	// A waiting parent sorts ahead of its completed branch.
+	if child.Threads[0] != parent || child.Threads[1].Title != side || child.Threads[1].ParentID != parent.ID ||
+		!strings.Contains(child.Text, "reply:fork") || strings.Contains(child.Text, side) {
+		t.Fatal("named branch affected its parent or prompt", child)
+	}
+	done := claudeRequest(t, m, Request{Op: "allow", ID: parent.ID, Run: parent.Run, Decision: pending.Pending[0].ID}, turn.Completed)
+	if !strings.Contains(done.Text, "reply:approve") || strings.Contains(done.Text, "調査") || strings.Contains(done.Text, renamed) {
+		t.Fatal("title leaked into transcript", done)
+	}
+	saved, err := load(filepath.Dir(m.file), m.provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if main, fork := saved.threads[parent.ID], saved.threads[child.ID]; main.Title != renamed || fork.Title != side ||
+		main.text != "" || fork.text != "" || main.Native != parent.Native || fork.ParentID != main.ID {
+		t.Fatal("names must persist independently of history", main.Summary, fork.Summary)
+	}
+}
+
+func TestTitleGuards(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	m, err := load(dir, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	original := Summary{ID: "one", Title: "before", Cwd: dir, Native: "existing"}
+	m.threads[original.ID] = &session{Summary: original}
+	reject := func(q Request) {
+		t.Helper()
+		q.Provider, q.Cwd = m.provider, dir
+		if res := m.handle(q); res.Error == "" || len(m.threads) != 1 || m.threads[original.ID].Summary != original {
+			t.Fatal("invalid title request changed state", q, res)
+		}
+	}
+	newTitle, stale := "after", "stale"
+	create := Request{Op: "send-named", Prompt: "private first prompt"}
+	rename := Request{Op: "rename", ID: original.ID, PreviousTitle: &original.Title}
+	reject(create)
+	reject(rename)
+	for _, title := range []string{"", " 　", "first\nsecond", "a\tb", "end\r", "a\u2028b", "a\u2029b", "\xff", strings.Repeat("あ", 73)} {
+		create.Title, rename.Title = &title, &title
+		reject(create)
+		reject(rename)
+	}
+	reject(Request{Op: "rename", ID: original.ID, Title: &newTitle})
+	reject(Request{Op: "rename", ID: original.ID, Title: &newTitle, PreviousTitle: &stale})
+	reject(Request{Op: "send", Title: &newTitle, Prompt: "unexpected"})
+	reject(Request{Op: "send-named", ID: original.ID, Title: &newTitle, Prompt: "unexpected"})
+	reject(Request{Op: "btw-named", ID: original.ID, Prompt: "unexpected"})
+	reject(Request{Op: "btw-named", Title: &newTitle, Prompt: "unexpected"})
+	if _, err := os.Stat(m.file); !os.IsNotExist(err) {
+		t.Fatal("rejected request modified the thread index")
+	}
+	// A failed write rolls back both creation and rename.
+	m.file = filepath.Join(dir, "missing", "threads.json")
+	create.Title, rename.Title = &newTitle, &newTitle
+	reject(create)
+	reject(rename)
+	m.file, m.provider = filepath.Join(dir, "threads.json"), "bedrock"
+	rename.Provider = m.provider
+	if res := m.handle(rename); res.Error != "" || res.Threads[0].Title != newTitle {
+		t.Fatal("legacy thread rename", res)
+	}
+}
+
+func TestRejectInvalidOrStaleModelBeforeSending(t *testing.T) {
+	dir := t.TempDir()
+	m, err := load(dir, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	s := &session{Summary: Summary{ID: "one", Cwd: dir, Native: "existing", Model: "current"}}
+	m.threads[s.ID] = s
+	reject := func(q Request) {
+		t.Helper()
+		q.ID, q.Provider, q.Prompt = s.ID, m.provider, "must not be sent"
+		if res := m.handle(q); res.Error == "" || s.active != nil || s.Model != "current" {
+			t.Fatal("accepted invalid model change", res)
+		}
+	}
+	for _, invalid := range []string{"--help", "two words", "id\n", "id\x00", strings.Repeat("x", 257)} {
+		reject(Request{Op: "send-model", Model: &invalid})
+	}
+	reject(Request{Op: "send-model"})
+	reject(Request{Op: "send-mode"})
+	reject(Request{Op: "btw-mode"})
+	on := true
+	reject(Request{Op: "send-mode", Plan: &on, PreviousPlan: &on})
+	old, next := "stale", "next"
+	reject(Request{Op: "send-model", Model: &next, PreviousModel: &old})
+	high, low, empty := "high", "low", ""
+	reject(Request{Op: "send-effort", Model: &next})
+	reject(Request{Op: "send-effort", Effort: &high})
+	for _, invalid := range []string{"--low", "two words", "high\n", strings.Repeat("a", 33)} {
+		reject(Request{Op: "send-effort", Model: &next, Effort: &invalid})
+	}
+	s.Effort = high
+	reject(Request{Op: "send-effort", Model: &s.Model, Effort: &high, PreviousEffort: &low})
+	reject(Request{Op: "send-effort", Model: &next, Effort: &empty})
+	reject(Request{Op: "send-model", Model: &next})
+	if s.Effort != high {
+		t.Fatal("rejected change mutated the thread effort")
+	}
+	m.provider = "claude-code"
+	unsupported := "ultra"
+	reject(Request{Op: "send-effort", Model: &next, Effort: &unsupported})
+	m.provider = "bedrock"
+	reject(Request{Op: "send-mode", Plan: &on})
+	reject(Request{Op: "send-model", Model: &next})
+	reject(Request{Op: "send-effort", Model: &next, Effort: &high})
+	if _, err := os.Stat(m.file); !os.IsNotExist(err) {
+		t.Fatal("rejected request modified the thread index")
+	}
+}
+
+func TestBtwRequiresValidParent(t *testing.T) {
+	dir := t.TempDir()
+	m, err := load(dir, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	parent := &session{Summary: Summary{ID: "main", Cwd: dir, Native: "native", Model: "current"}}
+	m.threads[parent.ID] = parent
+	q := Request{Op: "btw", Provider: m.provider, Prompt: "question", Cwd: t.TempDir()}
+	reject := func(reason string) {
+		t.Helper()
+		before := parent.Summary
+		res := m.handle(q)
+		if !strings.Contains(res.Error, reason) || len(m.threads) != 1 || parent.Summary != before {
+			t.Fatalf("expected %q without changing the parent, got %+v", reason, res)
+		}
+	}
+	reject("main session")
+	q.ID = parent.ID
+	parent.Archived = true
+	reject("main session")
+	parent.Archived, parent.Native = false, ""
+	reject("main session")
+	parent.Native, parent.ParentID = "native", "root"
+	reject("main session")
+	parent.ParentID = ""
+	stale := "old"
+	q.PreviousModel = &stale
+	reject("model or effort changed")
+	q.PreviousModel = nil
+	// The request's own valid Cwd must not bypass the parent identity check.
+	parent.cwdID = "replaced"
+	reject("working directory changed")
+	parent.cwdID = ""
+	m.file = filepath.Join(dir, "missing", "threads.json")
+	reject("missing")
+	for _, provider := range []string{"claude", "bedrock"} {
+		m.provider, q.Provider = provider, provider
+		reject("existing threads only")
+	}
+}
+
 func TestLocalClaudeSelection(t *testing.T) {
 	dir := t.TempDir()
 	cli := filepath.Join(dir, "claude")

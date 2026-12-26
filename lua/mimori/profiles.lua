@@ -21,27 +21,42 @@ function M.setup(state_dir)
   end
 end
 
-local function preference()
-  return vim.fs.joinpath(M.root, "default-profile")
+local function limit(profile)
+  return profile and 65536 or 1024
 end
 
-function M.preferred()
+local function preference(profile)
+  return vim.fs.joinpath(M.root, profile and ("default-model-" .. profile.id) or "default-profile")
+end
+
+function M.read_preference(profile)
   -- Another editor in this environment may have changed the selection.
-  local f = preference()
+  local f = preference(profile)
   local st, err, code = uv.fs_lstat(f)
   if not st and code == "ENOENT" then
     return
   end
-  if not st or st.type ~= "file" or st.size > 1024 then
-    return nil, err or "invalid profile preference"
+  if not st or st.type ~= "file" or st.size > limit(profile) then
+    return nil, err or ("Invalid preference: " .. f)
   end
   local ok, lines = pcall(vim.fn.readfile, f, "", 2)
   if not ok then
     return nil, lines
   end
-  local id, provider = (lines[1] or ""):match("^([%w_-]+):([%w_-]+)$")
+  if #lines ~= 1 then
+    return nil, "Invalid preference: " .. f
+  end
+  return lines[1]
+end
+
+function M.preferred()
+  local value, err = M.read_preference()
+  if not value then
+    return nil, err
+  end
+  local id, provider = value:match("^([%w_-]+):([%w_-]+)$")
   local p = M.by_id[id]
-  if #lines ~= 1 or not p or p.provider ~= provider then
+  if not p or p.provider ~= provider then
     return nil, "Saved profile unavailable. Use :MimoriProfile to choose another."
   end
   -- A previous account-specific choice cannot authorize the CLI's current
@@ -52,14 +67,20 @@ function M.preferred()
   return p
 end
 
-local function save(p)
-  vim.fn.mkdir(M.root, "p", 448)
-  local f = preference()
+function M.save_preference(value, profile)
+  if #value + 1 > limit(profile) then
+    return nil, "Preference too large"
+  end
+  local created, failure = pcall(vim.fn.mkdir, M.root, "p", 448)
+  if not created then
+    return nil, failure
+  end
+  local f = preference(profile)
   local fd, tmp = uv.fs_mkstemp(f .. ".XXXXXX")
   if not fd then
     return nil, tmp
   end
-  local data = p.id .. ":" .. p.provider .. "\n"
+  local data = value .. "\n"
   local count, err = uv.fs_write(fd, data, 0)
   local closed, ce = uv.fs_close(fd)
   if closed and count == #data then
@@ -70,7 +91,7 @@ local function save(p)
     err = why
   end
   uv.fs_unlink(tmp)
-  return nil, err or ce or "Cannot save profile"
+  return nil, err or ce or "Cannot save preference"
 end
 
 function M.choose(force, done)
@@ -120,11 +141,11 @@ function M.choose(force, done)
         done(nil)
         return
       end
-      local called, ok, why = pcall(save, selected)
-      if called and ok then
+      local ok, why = M.save_preference(selected.id .. ":" .. selected.provider)
+      if ok then
         done(selected)
       else
-        done(nil, called and why or ok)
+        done(nil, why)
       end
     end)
   end

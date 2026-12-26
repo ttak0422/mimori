@@ -1,4 +1,5 @@
 // One SDK query per child. Only the parent may answer a live tool request.
+import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { start } from "./bedrock.js";
@@ -12,12 +13,51 @@ let lastRun;
 let sequence = 0;
 
 function send(event) {
-  process.stdout.write(JSON.stringify({ run: active.run, ...event }) + "\n");
+  process.stdout.write(JSON.stringify({ run: active?.run, ...event }) + "\n");
 }
 
 function finishTurn() {
+  clearTimeout(active?.receiptTimeout);
   for (const reply of pending.values()) reply(null);
   active = undefined;
+}
+
+function warnUnconfirmedSteers() {
+  if (active?.unconfirmed.size)
+    send({
+      kind: "text",
+      text: "\n[Claude did not confirm receiving all corrections. Check the conversation before retrying.]\n",
+    });
+}
+
+function userMessage(content) {
+  return {
+    type: "user",
+    uuid: randomUUID(),
+    message: { role: "user", content },
+    parent_tool_use_id: null,
+  };
+}
+
+function steer({ run, id, steer: text }) {
+  const reject = (text) => send({ run, kind: "steer_error", id, text });
+  if (!active || active.run !== run || active.stopping)
+    return reject("Claude turn has changed");
+  if (!handle || !prompts?.writable)
+    return reject("Claude streaming input is unavailable");
+  if (typeof id !== "string" || !id || typeof text !== "string" || !text.trim())
+    return reject("Invalid steering request");
+  if (active.steers.has(id)) return reject("Steering request already accepted");
+  // A Claude result can identify at most 64 sends, including the original.
+  if (active.steers.size >= 63)
+    return reject("Too many steering requests in this turn");
+  const message = userMessage(text);
+  active.steers.add(id);
+  active.unconfirmed.add(message.uuid);
+  // "next" folds into the current turn after live tools finish. "now"
+  // can interrupt Claude, which is a different action.
+  prompts.write({ ...message, priority: "next", origin: { kind: "human" } });
+  send({ kind: "steered", id });
 }
 
 async function request(event, signal) {
@@ -108,7 +148,7 @@ function legacyProcessEnv(provider) {
   return env;
 }
 
-async function run({ provider, cli, prompt, resume, model }) {
+async function run({ provider, cli, prompt, resume, forkFrom, model, effort, plan }) {
   handle = start({
     cwd: process.cwd(),
     env: provider === "claude-code" ? undefined : legacyProcessEnv(provider),
@@ -116,7 +156,10 @@ async function run({ provider, cli, prompt, resume, model }) {
     cli,
     prompt,
     model,
+    effort,
+    plan,
     resume: resume || undefined,
+    forkFrom,
     decide,
     ask,
     tools: ["Read", "Glob", "Grep", "Edit", "Write", "Bash", "AskUserQuestion"],
@@ -125,14 +168,53 @@ async function run({ provider, cli, prompt, resume, model }) {
     if (text.trim()) active.hasText = true;
     send({ kind: "text", text });
   }
+  // Init can name an alias. Prefer the top-level assistant's resolved model
+  // when it becomes available, ignoring subagent and synthetic error frames.
+  function reportModel(value) {
+    if (
+      typeof value !== "string" ||
+      !value ||
+      value === "<synthetic>" ||
+      value === active.model
+    )
+      return;
+    active.model = value;
+    send({ kind: "model", model: value });
+  }
   for await (const event of handle.messages()) {
     // Informational SDK events may arrive between completed turns.
     if (!active) continue;
     const m = event.message;
+    if (active.unconfirmed.size && !m.parent_tool_use_id) {
+      for (const uuid of m.user_message_uuids ?? [m.user_message_uuid]) {
+        // Once the next reply starts, let it run as long as needed,
+        // including time spent on tools and waiting for approvals.
+        if (active.unconfirmed.delete(uuid))
+          clearTimeout(active.receiptTimeout);
+      }
+    }
     if (event.type === "result") {
       // The terminal result can be the only source of answer text.
       if (event.status === "completed" && !active.hasText && m.result)
         writeText(m.result);
+      // Claude can finish before picking up a steer. The CLI will then
+      // answer it in another native turn. Keep both results under the
+      // original run, even if the first predates the CLI's queue update.
+      if (
+        event.status === "completed" &&
+        !active.stopping &&
+        active.unconfirmed.size
+      ) {
+        if (active.hasText) writeText("\n");
+        active.hasText = false;
+        active.streamed = false;
+        clearTimeout(active.receiptTimeout);
+        // A hook can silently drop a message, and old CLIs may omit UUIDs.
+        // Retire the connection rather than replay or release it for reuse.
+        active.receiptTimeout = setTimeout(fail, 30_000);
+        continue;
+      }
+      warnUnconfirmedSteers();
       send({
         kind: "end",
         id: event.sessionId,
@@ -145,9 +227,13 @@ async function run({ provider, cli, prompt, resume, model }) {
       finishTurn();
     } else if (m.type === "system" && m.subtype === "init") {
       send({ kind: "session", id: m.session_id });
+      reportModel(m.model);
     } else if (m.type === "stream_event") {
       const e = m.event;
-      if (e.type === "message_start") active.streamed = false;
+      if (e.type === "message_start") {
+        if (!m.parent_tool_use_id) reportModel(e.message?.model);
+        active.streamed = false;
+      }
       if (
         e.type === "content_block_delta" &&
         e.delta.type === "text_delta" &&
@@ -157,6 +243,7 @@ async function run({ provider, cli, prompt, resume, model }) {
         writeText(e.delta.text);
       }
     } else if (m.type === "assistant") {
+      if (!m.parent_tool_use_id && !m.error) reportModel(m.message.model);
       // The SDK repeats complete text blocks after streaming their deltas.
       for (const part of m.message.content) {
         if (part.type === "text" && (active.streamed || part.text))
@@ -168,6 +255,7 @@ async function run({ provider, cli, prompt, resume, model }) {
   }
 }
 function fail() {
+  warnUnconfirmedSteers();
   // A live query may already have acted. EOF lets the parent distinguish
   // a lost connection from a provider-reported terminal failure.
   if (active && !(handle && prompts))
@@ -179,25 +267,28 @@ function fail() {
   input.close();
 }
 function begin(msg) {
-  // The parent sends at most one outstanding prompt. Reject overlap and
-  // an immediate replay instead of queueing either on a live CLI.
+  // Only a steer may contribute more input to a live run. Reject overlapping
+  // runs and immediate replays before writing to the SDK.
   const { run: id, prompt } = msg;
   if (active || typeof prompt !== "string" || !prompt.trim()) return fail();
   if (id !== undefined && (typeof id !== "string" || !id)) return fail();
   if (handle && (!prompts || !id || id === lastRun)) return fail();
 
-  active = { run: id, streamed: false, hasText: false, stopping: false };
+  active = {
+    run: id,
+    streamed: false,
+    hasText: false,
+    stopping: false,
+    steers: new Set(),
+    unconfirmed: new Set(),
+  };
   lastRun = id;
   if (!handle) {
     if (msg.provider === "claude-code" && id)
       prompts = new PassThrough({ objectMode: true });
     run({ ...msg, prompt: prompts ?? prompt }).then(() => input.close(), fail);
   }
-  prompts?.write({
-    type: "user",
-    message: { role: "user", content: prompt },
-    parent_tool_use_id: null,
-  });
+  prompts?.write(userMessage(prompt));
 }
 
 process.stdout.on("error", () => input.close());
@@ -211,6 +302,7 @@ input.on("line", (line) => {
   if (input.closed) return;
   try {
     const msg = JSON.parse(line);
+    if ("steer" in msg) return steer(msg);
     if ("prompt" in msg) return begin(msg);
     if (!active || msg.run !== active.run || active.stopping) return;
     if (msg.stop) {

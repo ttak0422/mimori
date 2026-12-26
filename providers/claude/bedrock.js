@@ -62,8 +62,11 @@ export function start({
   cwd,
   env,
   model,
+  effort,
+  plan,
   prompt,
   resume,
+  forkFrom,
   tools,
   decide,
   ask,
@@ -87,6 +90,11 @@ export function start({
   }
   let closed = false;
   let stopping = false;
+  // Restrict the exposed tools too. User settings may pre-authorize tools
+  // before canUseTool runs, and a prompt alone cannot enforce read-only use.
+  const enabled = plan
+    ? tools.filter((t) => ["Read", "Glob", "Grep", "AskUserQuestion"].includes(t))
+    : tools;
   const q = query({
     prompt,
     options: {
@@ -96,17 +104,29 @@ export function start({
       ...(provider === "claude-code"
         ? { settingSources: ["user"] }
         : { settingSources: [], env: legacyEnvironment(provider, env) }),
-      ...(provider === "bedrock"
-        ? { model }
-        : { pathToClaudeCodeExecutable: cli }),
+      ...(provider === "bedrock" ? {} : { pathToClaudeCodeExecutable: cli }),
+      ...(provider !== "claude" && model ? { model } : {}),
+      ...(provider === "claude-code" && effort ? { effort } : {}),
       includePartialMessages: true,
-      resume,
-      tools,
+      resume: forkFrom || resume,
+      forkSession: Boolean(forkFrom),
+      tools: enabled,
       strictMcpConfig: true,
-      permissionMode: "default",
+      permissionMode: plan ? "plan" : "default",
+      // The CLI's default workflow relies on a writable plan file.
+      ...(plan
+        ? {
+            planModeInstructions:
+              "Inspect the code and ask clarifying questions as needed. " +
+              "Mimori displays the plan in chat. Write, Edit and ExitPlanMode are unavailable. " +
+              "Return the full proposed plan and verification steps in your final message.",
+          }
+        : {}),
       canUseTool: async (name, input, context) => {
         const deny = { behavior: "deny", message: "No active approval" };
         if (closed || stopping || context.signal.aborted) return deny;
+        if (plan && !enabled.includes(name))
+          return { behavior: "deny", message: "Plan mode is read-only." };
         try {
           if (name === "AskUserQuestion") {
             const answers = await ask?.(

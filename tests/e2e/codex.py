@@ -42,31 +42,67 @@ for line in sys.stdin:
     if method == "initialize":
         record(method)
         send(id=ticket, result={})
+    elif method == "model/list":
+        record(method)
+        send(id=ticket, result={"data": [
+            {"model": "fixture-small", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]},
+            {"model": "fixture-large", "supportedReasoningEfforts": [
+                {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]},
+        ]})
+    elif method == "thread/fork":
+        record(method)
+        assert params["threadId"] == "native" and turn == "turn-first"
+        assert Path(params["cwd"]) == Path.cwd()
+        assert params["sandbox"] == "workspace-write" and params["approvalPolicy"] == "on-request"
+        send(id=ticket, result={"thread": {"id": "branch", "forkedFromId": "native"}, "model": "fixture-small"})
     elif method in ("thread/start", "thread/resume"):
         record(method)
-        assert "model" not in params and "modelProvider" not in params
+        assert "modelProvider" not in params
         assert params["sandbox"] == "workspace-write" and params["approvalPolicy"] == "on-request"
         resumed = method == "thread/resume"
         assert params.get("threadId") == ("native" if resumed else None)
         assert Path(params["cwd"]) == Path.cwd()
-        send(id=ticket, result={"thread": {"id": "native"}})
+        assert params.get("model") == ("fixture-large" if resumed else None)
+        send(id=ticket, result={"thread": {"id": "native"}, "model": params.get("model", "fixture-small")})
+    elif method == "turn/start" and params["threadId"] == "branch":
+        prompt = params["input"][0]["text"]
+        assert prompt in ("question", "more") and turn == "turn-first"
+        record(prompt)
+        branch_turn = "branch-" + prompt
+        send(id=ticket, result={"turn": {"id": branch_turn}})
+        send(method="item/agentMessage/delta",
+             params=dict(threadId="branch", turnId=branch_turn, itemId="m", delta=prompt + "-ok"))
+        send(method="turn/completed",
+             params=dict(threadId="branch", turn=dict(id=branch_turn, status="completed")))
     elif method == "turn/start":
         prompt = params["input"][0]["text"]
         record(prompt)
         assert params["threadId"] == "native"
+        default_model = prompt in ("first", "sketch revised")
+        assert params.get("model") == (None if default_model else "fixture-large")
+        assert params.get("effort") == (None if default_model else "high")
         previous, turn = turn, "turn-" + prompt
         send(id=ticket, result={"turn": {"id": turn}})
         if resumed:
             assert previous is None and prompt == "again"
             delta("resume-ok")
-        elif prompt == "follow-up":
+        elif prompt == "sketch revised":
             assert previous == "turn-first"
+            assert params["collaborationMode"]["mode"] == "plan"
+            assert params["sandboxPolicy"]["type"] == "readOnly" and params["approvalPolicy"] == "never"
+            send(method="item/completed", params=dict(threadId="native", turnId=turn,
+                 item=dict(type="plan", id="proposal", text="proposed steps")))
+            finish("completed")
+        elif prompt == "follow-up":
+            assert previous == "turn-sketch revised"
+            assert params["collaborationMode"]["mode"] == "default"
+            assert params["sandboxPolicy"]["type"] == "workspaceWrite"
             # Delayed frames from the first turn must not reach the new one.
             send(method="item/agentMessage/delta",
                  params=dict(threadId="native", turnId=previous, itemId="m", delta="late-delta"))
             send(method="turn/completed", params=dict(threadId="native", turn=dict(id=previous, status="failed")))
             delta("follow-up-ok")
-            finish("completed")
+            # Keep this turn open for both the queued and direct corrections.
         else:
             assert previous is None and prompt == "first"
             delta("stream-begin")
@@ -79,6 +115,20 @@ for line in sys.stdin:
             send(method="item/started", params=dict(threadId="native", turnId=turn, startedAtMs=1,
                                                    item=dict(item, id="other")))
             send(id=5, method="item/fileChange/requestApproval", params=approval)
+    elif method == "turn/steer":
+        assert turn == "turn-follow-up"
+        assert params["threadId"] == "native" and params["expectedTurnId"] == turn
+        assert not {"model", "effort", "collaborationMode", "sandboxPolicy"}.intersection(params)
+        item, = params["input"]
+        assert item["type"] == "text"
+        record(method + " " + item["text"])
+        send(id=ticket, result={"turnId": turn})
+        if item["text"] == "queued correction":
+            delta("queue-steered")
+        else:
+            assert item["text"] == "direct correction"
+            delta("draft-steered")
+            finish("completed")
     elif method == "turn/interrupt":
         assert params == dict(threadId="native", turnId=turn)
         record(method)

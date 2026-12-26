@@ -15,13 +15,16 @@ import (
 var node, bridge string
 
 type claudeEvent struct {
-	Run, Kind, ID, Text, Status string
-	Questions                   []Question
+	Run, Kind, ID, Text, Status, Model string
+	Questions                          []Question
 }
 
 // A thread has at most one active run. The bridge owns one SDK query for
 // that thread, but the wire run ID and all approvals change on every send.
 type claudeProcess struct {
+	model  string // Requested override. The CLI may resolve an alias differently.
+	effort string
+	plan   bool
 	ctx    context.Context
 	close  context.CancelFunc
 	cmd    *exec.Cmd
@@ -96,6 +99,16 @@ func (p *claudeProcess) read(m *manager, s *session, out io.Reader) {
 func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 	r.Lock()
 	previous := r.s.claude
+	if r.forkFrom != "" && (previous != nil || r.s.Native != "") {
+		r.Unlock()
+		return nil, nil, errors.New("Claude fork requires a new session")
+	}
+	override, effort, plan := r.s.Model, r.s.Effort, r.s.Plan
+	// Wait for the previous query to close before resuming the same native
+	// session with a different model, reasoning effort or tool set.
+	if previous != nil && (previous.model != override || previous.effort != effort || previous.plan != plan) {
+		previous.retire()
+	}
 	if previous != nil && previous.ctx.Err() == nil {
 		previous.idle.Stop()
 		previous.idle = nil
@@ -116,6 +129,9 @@ func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 	environment, cli, model, err := r.claudeEnvironment()
 	if err != nil {
 		return nil, nil, err
+	}
+	if r.provider == "claude-code" {
+		model = override
 	}
 	if err = r.ctx.Err(); err != nil {
 		return nil, nil, err
@@ -142,7 +158,10 @@ func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 		return nil, nil, err
 	}
 	p := &claudeProcess{
-		ctx: ctx, close: cancel, cmd: cmd, input: json.NewEncoder(in),
+		model:  override,
+		effort: effort,
+		plan:   plan,
+		ctx:    ctx, close: cancel, cmd: cmd, input: json.NewEncoder(in),
 		events: make(chan claudeEvent), done: make(chan struct{}), lease: make(chan struct{}),
 	}
 	r.Lock()
@@ -157,8 +176,18 @@ func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 	go p.read(r.manager, r.s, out)
 
 	request := fields{"provider": r.provider, "cli": cli, "resume": r.s.Native}
+	if plan {
+		request["plan"] = true
+	}
+	if r.forkFrom != "" {
+		// Never pass the parent's ID as an ordinary resume request.
+		request["forkFrom"] = r.forkFrom
+	}
 	if model != "" {
 		request["model"] = model
+	}
+	if r.provider == "claude-code" && effort != "" {
+		request["effort"] = effort
 	}
 	return p, request, nil
 }
@@ -223,6 +252,10 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 		return turn.Disconnected, err
 	}
 	a := approvals{map[string]string{}, make(chan answer)}
+	var steers <-chan *steer
+	if r.provider == "claude-code" {
+		steers = r.enableSteering()
+	}
 	stop := r.ctx.Done()
 	for {
 		select {
@@ -231,6 +264,10 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 		case <-stop:
 			stop = nil
 			err = send(fields{"stop": true})
+		case p := <-steers:
+			if r.dispatchSteer(p) {
+				err = send(fields{"id": p.id, "steer": p.text})
+			}
 		case x := <-a.replies:
 			if a.live(x) {
 				live := r.ctx.Err() == nil
@@ -250,9 +287,15 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 				}
 			}
 			switch e.Kind {
+			case "steered":
+				r.acknowledgeSteer(e.ID, nil)
+			case "steer_error":
+				r.acknowledgeSteer(e.ID, errors.New("Claude rejected steer: "+e.Text))
 			case "session":
 				err = r.sessionID(e.ID)
 				r.activity("Thinking")
+			case "model":
+				r.observedModel(e.Model)
 			case "activity":
 				r.activity(e.Text)
 				r.write("\n› " + e.Text + "\n")
@@ -274,6 +317,9 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 					}
 				}
 				if e.Status == "completed" {
+					if r.forkFrom != "" && r.s.Native == "" {
+						return turn.Disconnected, errors.New("missing Claude fork session ID")
+					}
 					return turn.Completed, nil
 				}
 				if stop == nil {

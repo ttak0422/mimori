@@ -76,7 +76,8 @@ def check(home, args):
 
     launch = ["spawn", "initialize"]
     started = launch + ["thread/start", "first"]
-    answered = started + ["accept", "blue", "follow-up"]
+    answered = started + ["thread/fork", "question", "more", "accept", "blue", "sketch revised"] + launch + ["model/list", "follow-up"]
+    answered += ["turn/steer queued correction", "turn/steer direct correction"]
     try:
         editor("start", started)
         if args.with_claude:
@@ -103,4 +104,4 @@ if __name__ == "__main__":
     parser.add_argument("--work-cli", type=Path, help="test work snapshots with this mimori executable")
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp).resolve(), parser.parse_args())
-    print("Goda harness selection, approval, reconnect, question, process reuse, history, resume and interrupt passed")
+    print("Goda harness selection, approval, reconnect, question, process reuse, steer, history, resume and interrupt passed")

@@ -1,7 +1,7 @@
 # Mimori v2
 
-Mimori runs coding sessions from Neovim and Nagi. Open a thread in an editing
-split, send a message, switch tabs and come back to a pending approval or
+Mimori runs coding sessions from Neovim and Nagi. Open a thread in a dedicated
+tab, send a message, switch tabs and come back to a pending approval or
 question. A detached daemon keeps work running when the editor closes.
 Komado can optionally display thread status.
 
@@ -31,7 +31,7 @@ vim.opt.runtimepath:prepend(checkout .. "/result-mimori-1")
 require("mimori").setup({
   binary = checkout .. "/result-mimori/bin/mimori-goda",
   state_dir = vim.fs.joinpath(vim.env.HOME, ".local/state/mimori-v2/personal"),
-  split = "below",
+  split = "tab",
   history = false,
   notify = true,
 })
@@ -47,10 +47,78 @@ for each new draft. Use `:MimoriProfile` or press `H` in a new draft to
 change it. Existing conversations always use their original harness.
 Opening the thread list or sidebar never chooses a harness.
 
+### From a question to a reviewed change
+
+1. Open `:MimoriNew`. Type `/` for available commands. Narrow the list,
+   select a command with the arrow keys and press Enter. In normal mode
+   press `?` for the same menu. Use `/model` to select a model and effort.
+2. Type `@` after a space to pick a project file, or use `/file`. The draft
+   includes a relative path. The harness can read it from the checkout.
+   Use a line range with `:MimoriSend` to include actual buffer text,
+   including unsaved changes.
+3. For a plan, type `/plan` and press Enter. Write the task and press Ctrl-S.
+   You can also type `/plan explain this change` to keep the question in
+   the draft. The header shows **Plan**. Press `I` on a completed plan to
+   prepare an implementation request, edit it and press Ctrl-S. Use
+   `/default` to leave Plan mode with your own instructions.
+4. During a run, press `i` to write a follow-up. Press Ctrl-S to **queue**
+   it for the next turn or Ctrl-Enter to **steer** the current work.
+   Use `/btw` for a separate conversation that can run immediately.
+5. Press `D` to review changes. Select a file with Enter, move between
+   hunks with `[c` and `]c`, then press `a` to add a hunk or a visual
+   selection to the original draft. Write your comment and send it.
+6. Press `T` to run tests in a local shell. Use Ctrl-\\ then Ctrl-N for
+   terminal normal mode. Select relevant output and press Enter to quote
+   it in the draft, or press `q` to hide the shell. A visual selection
+   followed by Enter in the chat also quotes the selected text.
+
+Plan mode uses the harness's planning controls. Codex runs with a read-only
+sandbox and Claude Code exposes only read, search and question tools.
+Mode changes are staged until you send. A side conversation inherits the
+parent's mode by default. The local terminal remains an ordinary shell
+under your control in either mode.
+
+The diff tab reads the current Git checkout under the session directory.
+It includes your own edits and other sessions' changes. It separates
+unstaged, staged, untracked and conflicted files. Press Enter on a patch
+to open the working file, Backspace for the file list, `r` to refresh and
+`q` to return. Previews are limited to 512 KiB. File suggestions use Git
+or fall back to ripgrep outside a repository. Set `completion = false`
+to disable automatic menus and keep explicit commands.
+
+### Steering and queued follow-ups
+
+During an active turn, press Ctrl-Enter in insert or normal mode in a
+reply to send a correction. If your terminal treats Ctrl-Enter as Enter, use
+`:MimoriSteer` or set `keys.steer` to another key. From the conversation,
+Ctrl-Enter steers the first queued message. Press `Q` and choose **Steer**
+to send a specific queued message while keeping the rest in order.
+
+Steering keeps the current model, effort and mode. Resolve any approval or
+question first. Use the queue for a different model or mode. Codex adds
+input to the running turn. Claude Code can read the correction after its
+current tool calls or in a subsequent response if the turn finishes first.
+Steering does not stop commands or undo edits. Press `x` in the conversation
+to request a stop.
+
+Accepted corrections appear as **You · Steer**. If delivery is uncertain,
+check the conversation and queue before retrying. An unconfirmed steer at
+the end of a turn pauses automatic queue processing.
+
+Each thread holds up to eight follow-ups in the running daemon. They run
+one at a time after successful completion, with their selected model,
+effort and mode. Press `Q` to edit or remove a queued prompt. Editing takes
+it out of the queue and returns it to an empty draft. Stopping, failure
+and disconnection pause the queue. Choose **Resume queue** to continue.
+Pending text stays in memory and is lost when the daemon exits. A queue
+keeps the idle daemon alive even after the editor closes.
+
+Subagent views and a persistent Git and pull request sidebar are deferred.
+
 ### Harnesses
 
 Install the CLI you want to use and configure its account, provider and
-model there. The picker checks local availability without starting a session.
+default model there. The harness picker checks availability without starting a session.
 Mimori remembers the harness choice. Each CLI reads its own settings and
 inherits the environment of the daemon that starts it.
 
@@ -74,7 +142,109 @@ If the saved harness becomes unavailable, Mimori keeps your draft and
 preference until you choose another harness. See the [adapter guide](providers/README.md)
 for configuration, permissions and compatibility with earlier v2 threads.
 
+### Naming a session
+
+By default, the first 72 characters of your first message become the title
+after whitespace is collapsed. To choose a title before sending, type
+`/name Fix login` on its own line and press Enter. In a reply, use
+`/rename Login tests`. Omit the name to edit it in a prompt. Both commands
+work in either draft and keep the rest of the draft intact. A new `/btw`
+draft gets its own title.
+
+Names take 1–72 characters on one line. Naming a draft does not start a
+session. Renaming a saved session updates its metadata immediately, even
+during a turn, without sending a message. In a single-window panel the
+conversation and its reply draft show the title and model in the window bar.
+
+### Choosing a model and effort
+
+In a draft, type `/model` on its own line and press Enter. Choose a model,
+then select a reasoning effort if the harness lists levels for that model.
+Choose **Harness default** in the effort picker to leave the level unset.
+Mimori removes the command line and keeps the rest of your text. Cancelling
+either picker leaves the previous model and effort unchanged. Nothing is sent.
+
+You can also press Esc then `M`, or run `:MimoriModel`. In a conversation
+or on a thread list row, `M` opens a reply draft. An existing thread adopts
+the new settings on the next send. Use `:MimoriModel <id>` to set a known
+ID directly without fetching the catalog.
+
+The draft header shows the selected model and any explicit effort. Conversations
+and the thread list show the selected effort and the model reported by the
+harness when available, such as `alias → resolved-id · high`. The conversation
+window bar keeps this visible while you scroll. The harness may limit the
+effective effort.
+
+Mimori remembers the most recent model for each harness and the last effort
+for each model. New drafts use those choices even if you have not sent the
+previous draft. Existing drafts and threads keep their own settings. Use
+`:MimoriModel default` in a new draft to follow the CLI configuration again.
+A thread with an explicit model can switch to another ID. Codex also keeps
+an explicit effort across turns. To use the CLI default again for either
+of these settings, start a new thread.
+
+Opening the picker briefly starts the selected CLI to read its catalog
+without sending a prompt. If discovery fails you can still enter an ID.
+Use the matching plugin and host build. An older daemon can reject an
+override until it exits and the new host starts a replacement.
+
+### Asking a separate question with `/btw`
+
+Press `i` in a Codex or Claude Code conversation, type `/btw Why did we choose this approach?`
+on its own line and press Enter. The answer opens on the right. The main
+conversation can keep running or waiting for approval. Any other lines in
+your original draft stay on the left.
+
+Use `/btw` alone to open a separate draft for a longer question. You can
+use `/model` there before sending with Ctrl-S. Press `i` in the right pane
+to ask a follow-up, or `q` to return to the main conversation. Reopen the
+branch from its **↳ BTW** row in the thread list.
+
+The harness forks the main session when you send the first question. It
+starts with the parent's available context, model and effort. Later turns
+stay in their own conversations. Use visual mode to yank any text you want
+to paste into the original reply. Both conversations use the same working
+directory and tool permissions, so file edits are visible to both. Start
+each new branch from the main conversation.
+
 ## Working with threads
+
+By default, Mimori opens a full-size tab and keeps your editing layout intact.
+The thread list and conversation share one window. Press `i` to reply in a
+small pane at the bottom, up to five rows including its header. Press Esc
+then `q` to hide the reply, or send it to restore the full conversation.
+Press `q` in the conversation or list to return to the original editing tab.
+Use `:MimoriNew` or press `n` in the list or a conversation to start a
+thread. The first prompt opens in the middle of the session window.
+As you write, it grows downwards and uses the space above when needed.
+Only the text you enter is sent.
+
+Use `:MimoriToggle` to switch between the editor and its existing session.
+The first press opens the thread list. Switching back keeps the conversation,
+unsent draft and any `/btw` column open. In split mode it moves focus between
+the editor and Mimori. An insert-mode shortcut leaves you in normal mode.
+For example, to bind Ctrl-Space in a GUI that forwards it to Neovim, add this
+after setup.
+
+```lua
+vim.keymap.set({ "n", "i" }, "<C-Space>", require("mimori").toggle)
+```
+
+To host Mimori in a sidebar, pass a `panel` table to `setup`. Its `open(buf)`
+function must display the supplied buffer, focus the panel and return its
+window ID. `win()` returns the current panel window ID or `nil`, and `close()`
+hides that window. The host manages the layout and leaves the buffers to
+Mimori. This option takes precedence over `split`.
+
+In panel mode the thread list, conversation, reply, `/btw`, diff and shell
+share one window. Press `i` in a conversation to write below the transcript.
+Page Up and Page Down scroll the messages while the cursor stays in the draft.
+New output follows the latest page until you scroll back. Only the draft is
+editable and sent. Press Esc then `q` to read or select text in the full
+conversation, then `i` to resume the draft.
+
+`:MimoriToggle` hides or restores the current view. Press `q` in a branch
+to return to its parent. The main editing windows keep their files.
 
 | Command | Action |
 | --- | --- |
@@ -83,6 +253,12 @@ for configuration, permissions and compatibility with earlier v2 threads.
 | `:MimoriNew [text]` | Open a draft for the current directory. A range appends the selected lines. Nothing is sent yet. |
 | `:MimoriSend [text]` | Draft a reply. With a line range, include the selected code from a project file. |
 | `:MimoriProfile` | Pick the profile for new threads. In a new draft it also changes that draft's target. |
+| `:MimoriModel [id]` | Pick a model and effort for a draft or reply, or set the model ID directly. |
+| `:MimoriRename [name]` | Name a draft or rename the open or selected session. |
+| `:MimoriCommands`, `:MimoriFile` | Choose a local command or a project file to reference. |
+| `:MimoriMode [plan\|default]` | Set the mode for the next send, or toggle it with `P`. |
+| `:MimoriQueue`, `:MimoriDiff`, `:MimoriTerminal` | Manage follow-ups, review the current checkout or open a shell in the session directory. |
+| `:MimoriSteer` | Send the current reply to the running turn. In the conversation, send the first queued message to that turn. |
 | `:MimoriStop` | Confirm interruption of the selected turn. |
 | `:MimoriStatus`, `:MimoriRefresh` | Check the selected profile and connection errors, or refresh the views. |
 
@@ -90,28 +266,37 @@ for configuration, permissions and compatibility with earlier v2 threads.
 | --- | --- |
 | Thread list | Enter opens a thread. `A` toggles archived rows. |
 | Conversation | `i` opens a reply, Backspace returns to the list. `y` confirms one approval or answers a question. `d` explicitly declines. Cancel a question picker to leave it pending. |
-| List and conversation | `n` starts a draft, `x` stops, `p` pins, `a` archives or restores, `m` marks the current result read, `r` refreshes, `q` hides. |
-| Draft | Ctrl-S sends in insert or normal mode. In normal mode Enter also sends, `H` selects a harness for a new thread and `q` hides the draft. Use `:bwipeout!` to discard it. |
+| List and conversation | `M` picks a reply model, `n` starts a draft, `x` stops, `p` pins, `a` archives or restores, `m` marks the current result read, `r` refreshes, `q` hides. |
+| Draft | Type `/model` then Enter to choose a model and effort. Ctrl-S sends in insert or normal mode. In normal mode Enter also sends, `H` selects a harness for a new thread, `M` selects a model and `q` hides the draft. Use `:bwipeout!` to discard it. |
 
-Drafts remain in this editor, one per reply target and one new draft per tab.
+Drafts remain in this editor, one per reply target and one new draft per
+editing tab. An editing tab and its Mimori tab share the same new draft.
 A thread that is already open in another tab takes you back to that tab.
-To follow up on a piece of code, keep one conversation visible alongside
-the file in the same tab. Select lines in the file and run
+To follow up on code, leave the conversation open and switch back to the
+editing tab that opened it (for example, with `gT`). In split mode, keep one
+conversation visible alongside the file. Select lines in the file and run
 `:'<,'>MimoriSend Review this change`. The draft shows the target, relative
 path, line numbers and selected text. Nothing is sent until you submit.
 Files outside the thread's working directory are rejected.
 
-A running or archived thread rejects additional sends. An ambiguous send
+Archived threads reject sends. An ambiguous send
 leaves the draft available for inspection. Check the thread before retrying.
 If a harness reports failure, reply to edit the last input while the daemon
 still has it. A failed launch without a native session opens a fresh draft.
 After a stop request, the daemon gives the harness up to ten seconds to
 acknowledge interruption before closing the connection.
 
-Set `split` to `below`, `above`, `left` or `right`. Change local keys with
+To open beside your code, change `split` from `tab` to `below`, `above`,
+`left` or `right`. Change local keys with
 `keys = { submit = "<C-g>", stop = false }`. The other action names are
-`send` (normal Enter), `profile`, `close`, `refresh`, `new`, `pin`, `archive`,
-`read`, `open`, `toggle_archived`, `reply`, `list`, `allow` and `deny`.
+`send` (normal Enter), `profile`, `model`, `close`, `refresh`, `new`, `pin`, `archive`,
+`read`, `open`, `toggle_archived`, `reply`, `list`, `allow`, `deny`, `commands`,
+`mode`, `implement`, `queue`, `steer`, `diff`, `terminal`, `quote`, `changes_add`,
+`changes_prev`, `changes_next`, `history_up` and `history_down`.
+Set `keys.slash_btw = false` to disable insert-mode Enter for `/btw`.
+Setting `keys.slash_model = false` keeps insert-mode Enter unmapped unless
+you explicitly enable `keys.slash_btw`. The send key still recognizes both
+commands on the current line.
 The default highlight links are `MimoriRunning`, `MimoriWaiting`, `MimoriDone`,
 `MimoriError`, `MimoriMuted` and `MimoriRole`. Restart Neovim to change the
 configured state directory or bindings.
@@ -179,17 +364,23 @@ end)
 ```
 
 Snapshots are local copies with `threads`, `errors` and `warnings`. Rows contain
-`text`, `hl` and an optional `ref` with both profile and thread ID. Thread
-summaries expose status, unread and pinned flags, working directory, title,
-and counts of pending questions and approvals. Prompt bodies, provider session
-IDs and approval payloads stay out of this API. The title includes the first
-72 characters of the initial prompt and may itself be sensitive.
+`text`, `hl` and an optional `ref` with both profile and thread ID. Pass
+`show_status = false` to `status.rows` to omit the status word and keep the
+highlight, unread and pin markers, and title. Thread
+summaries expose the requested `model` and `effort`, the last reported `actual_model`
+(empty when unknown), status, unread and pinned flags, working directory, title,
+counts of pending questions and approvals, `plan`, `can_steer`, the `queued` count and whether the session is resumable.
+A BTW thread includes its parent's `ref` as `parent`. Prompt bodies, provider session
+IDs and approval payloads stay out of this API. The title is saved even when
+history is off. Use `/name` before sending to keep the first 72 characters of
+a sensitive prompt out of the title.
 
 The subscription receives a cached snapshot immediately, then updates.
 Visible views share one refresh timer (`interval = 600` milliseconds).
-Notifications track pending decisions and turn outcomes while the editor
-is running, including when a known active thread is hidden. Set
-`notify = false` to stop watching hidden work once views unsubscribe.
+Mimori notifies you of approval requests, questions, failures and
+disconnections, even for hidden active threads. Completed and stopped
+turns update their status silently. Set `notify = false` to disable these
+notifications and stop watching hidden work once views unsubscribe.
 
 ## State and recovery
 
@@ -200,7 +391,8 @@ retains its launch environment.
 
 Opening the list does not launch a harness. Goda communicates over a private
 Unix socket. Closing an editor leaves active turns and pending requests in
-the daemon. It exits after 30 minutes without client requests when idle.
+the daemon. It exits after 30 minutes without client requests when there
+are no active turns or queued messages.
 On reconnect, a stale turn is marked disconnected. An answer is bound to
 one thread, run and request. Mimori never replays it automatically.
 The daemon checks the device and inode of the working directory before
@@ -212,7 +404,8 @@ The private `threads.json` includes titles, working directories, native
 session IDs, activity timestamps, results and flags. The daemon keeps a bounded
 recent transcript (up to 128 KiB per thread). By default the text disappears
 when the daemon exits. Set `history = true` to include text from turns sent
-by this editor in the index. This can include code, commands and tool output.
+by this editor in the index. A correction is recorded only if both the
+original turn and the correction opted in. This can include code, commands and tool output.
 Stored text is plaintext, shared with all clients using that directory.
 Turning the option off does not erase previously recorded turns. Question
 answers are sent directly to the provider. Free-text answers use a temporary
@@ -226,7 +419,9 @@ and leaves its history intact.
 Run `nix flake check` on a supported host. The editor tests use a temporary
 home, the packaged Goda host and a simulated Codex server across three editor
 processes. They cover approvals, questions, reconnection, pinning, archiving,
-history, process reuse, resume, interruption and work updates from the CLI.
+history, process reuse, resume, interruption, steering, branching, Plan mode, queued
+follow-ups and work updates from the CLI. Separate tests use interactive
+completion, temporary Git repositories and a local shell for review and quoting.
 Run `go test -race ./...` for the CLI, storage and daemon.
 The [Codex and Claude Code tests](providers/README.md#verification) use
 local fixtures and require no paid model requests.

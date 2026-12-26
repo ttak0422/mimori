@@ -221,7 +221,22 @@ test("Bedrock SDK with a local event stream", async (t) => {
   const id = await run(false);
   assert.ok(id);
   assert.ok(!fs.existsSync(home + "/example.txt"));
+  const fork = await drain(
+    start({ ...options, forkFrom: id, prompt: "child-only-question" }),
+  );
+  assert.equal(fork.status, "completed");
+  assert.ok(fork.sessionId);
+  assert.notEqual(fork.sessionId, id);
+  assert.ok(
+    bodies.some(
+      (body) =>
+        body.includes("toolu_fixture") && body.includes("child-only-question"),
+    ),
+  );
+  bodies.length = 0;
   assert.equal(await run(false, id), id);
+  assert.ok(bodies.some((body) => body.includes("toolu_fixture")));
+  assert.ok(!bodies.some((body) => body.includes("child-only-question")));
   turn = 0;
   await run(true);
   assert.equal(fs.readFileSync(home + "/example.txt", "utf8"), "fixture");
@@ -255,6 +270,7 @@ test("Bedrock SDK with a local event stream", async (t) => {
       assert.match(q.text, /Select colors/);
       assert.deepEqual(q.options, ["Blue", "Green"]);
       assert.equal(q.multi, true);
+      write({ id: "unsupported", steer: "legacy-steer-fixture" });
       write({ id: e.id, answers: { [q.id]: ["Blue", "Green"] } });
     } else if (e.kind === "approval") {
       assert.fail("question presented as tool approval");
@@ -265,11 +281,62 @@ test("Bedrock SDK with a local event stream", async (t) => {
   }
   assert.equal(events.at(-1)?.status, "completed", JSON.stringify(events));
   assert.equal(events.filter((e) => e.kind === "question").length, 1);
+  assert.equal(events.find((e) => e.kind === "steer_error")?.id, "unsupported");
+  assert.ok(!bodies.some((body) => body.includes("legacy-steer-fixture")));
   assert.ok(bodies.some((body) => body.includes("Blue, Green")));
   const partials = events.filter((e) => e.kind === "text").map((e) => e.text);
   assert.equal(partials.join("").trim(), "OK");
   assert.ok(partials.includes("O"), JSON.stringify(partials));
   question = undefined;
+
+  await t.test("steering during a Claude Code tool call", async (t) => {
+    turn = 0;
+    bodies.length = 0;
+    fs.rmSync(home + "/example.txt");
+    const cli = fileURLToPath(
+      import.meta.resolve(
+        `@anthropic-ai/claude-agent-sdk-${process.platform}-${process.arch}/claude`,
+      ),
+    );
+    const bridge = spawnBridge(t, home, {
+      ...env,
+      CLAUDE_CODE_USE_BEDROCK: "1",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    });
+    const input = (msg) =>
+      bridge.stdin.write(JSON.stringify({ run: "steer", ...msg }) + "\n");
+    input({
+      provider: "claude-code",
+      model: options.model,
+      cli,
+      prompt: "start",
+    });
+    let approval, completed;
+    for await (const line of createInterface({ input: bridge.stdout })) {
+      const e = JSON.parse(line);
+      assert.equal(e.run, "steer");
+      if (e.kind === "approval") {
+        approval = e.id;
+        input({ id: "correction", steer: "new-instructions-fixture" });
+      } else if (e.kind === "steered") {
+        assert.equal(e.id, "correction");
+        input({ id: approval, allow: false });
+      } else if (e.kind === "end") {
+        completed = e.status;
+        bridge.stdin.end();
+        break;
+      }
+    }
+    assert.equal(completed, "completed");
+    assert.equal(turn, 2);
+    assert.ok(
+      bodies.some(
+        (body) =>
+          body.includes("toolu_fixture") &&
+          body.includes("new-instructions-fixture"),
+      ),
+    );
+  });
 
   const waiting = new Promise((resolve) => {
     stall = resolve;
@@ -320,14 +387,27 @@ require('node:fs').writeFileSync('launch.json', JSON.stringify({
   receivedSession: process.env.AWS_SESSION_TOKEN === "fixture-session-token",
 }));
 const emit = data => console.log(JSON.stringify(data));
-let prompt;
+let prompt, original;
 createInterface({ input: process.stdin }).on('line', line => {
   const msg = JSON.parse(line);
   if (msg.type === 'control_request') {
+    if (msg.request.subtype === 'initialize')
+      require('node:fs').writeFileSync('init.json', JSON.stringify(msg.request));
     emit({type:'control_response',response:{subtype:'success',request_id:msg.request_id,
       response:{commands:[],agents:[],models:[],account:{}}}});
     if (msg.request.subtype === 'interrupt')
       emit({type:'result',subtype:'success',session_id:'fixture',result:'Stopped',is_error:true});
+  } else if (msg.type === 'user' && msg.priority === 'next') {
+    require('node:fs').appendFileSync('steers', JSON.stringify(msg) + '\\n');
+    const result = (result, uuid) => emit({type:'result',subtype:'success',
+      session_id:'fixture',result,is_error:false,user_message_uuids:[uuid]});
+    result('original', original);
+    if (msg.message.content === 'lost') return process.stdin.destroy();
+    if (msg.message.content === 'hold') return;
+    result(msg.message.content, msg.uuid);
+  } else if (msg.type === 'user' && msg.message.content === 'steer-test') {
+    original = msg.uuid;
+    emit({type:'system',subtype:'init',session_id:'fixture'});
   } else if (msg.type === 'user' && process.env.TEST_APPROVALS) {
     prompt = msg.message.content;
     require('node:fs').appendFileSync('calls', process.pid + ' ' + prompt + '\\n');
@@ -353,7 +433,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   return { home, cli, env };
 }
 
-function interactiveCLI(t) {
+function interactiveCLI(t, options = {}) {
   const { home, cli, env } = cliFixture(t);
   const child = spawnBridge(t, home, { ...env, TEST_APPROVALS: "1" });
   const write = (msg) => child.stdin.write(JSON.stringify(msg) + "\n");
@@ -368,9 +448,20 @@ function interactiveCLI(t) {
     assert.equal(event.kind, kind, JSON.stringify(event));
     return event;
   }
-  write({ provider: "claude-code", cli, run: "r1", prompt: "first" });
+  write({ provider: "claude-code", cli, run: "r1", prompt: "first", ...options });
   return { home, child, write, next, events };
 }
+
+test("plan mode exposes only read tools and questions and declines write requests", async (t) => {
+  const { home, next } = interactiveCLI(t, { plan: true });
+  assert.equal((await next("r1", "text")).text, "first:deny");
+  assert.equal((await next("r1", "end")).status, "completed");
+  const { args } = JSON.parse(fs.readFileSync(home + "/launch.json", "utf8"));
+  const init = JSON.parse(fs.readFileSync(home + "/init.json", "utf8"));
+  assert.ok(args.includes("--permission-mode=plan"));
+  assert.ok(args.includes("--tools=Read,Glob,Grep,AskUserQuestion"));
+  assert.match(init.planModeInstructions, /plan in chat/);
+});
 
 test("one Claude Code process serves successive turns with isolated approvals", async (t) => {
   const { home, write, next, events } = interactiveCLI(t);
@@ -399,6 +490,58 @@ test("one Claude Code process serves successive turns with isolated approvals", 
     .split("\n");
   const [pid] = calls[0].split(" ");
   assert.deepEqual(calls, [pid + " first", pid + " second", pid + " third"]);
+});
+
+test("a late steer stays with the original run across two native results", async (t) => {
+  const { home, write, next } = interactiveCLI(t, { prompt: "steer-test" });
+  await next("r1", "session");
+  const steer = { run: "r1", id: "opaque-request-id", steer: "corrected" };
+  write({ ...steer, steer: "   " });
+  await next("r1", "steer_error");
+  write(steer);
+  write(steer);
+  assert.equal((await next("r1", "steered")).id, steer.id);
+  assert.equal((await next("r1", "steer_error")).id, steer.id);
+  assert.equal((await next("r1", "text")).text, "original");
+  assert.equal((await next("r1", "text")).text, "\n");
+  assert.equal((await next("r1", "text")).text, "corrected");
+  assert.equal((await next("r1", "end")).status, "completed");
+
+  write(steer);
+  await next("r1", "steer_error");
+  write({ run: "r2", prompt: "second" });
+  const pending = await next("r2", "approval");
+  write(steer);
+  await next("r1", "steer_error");
+  write({ run: "r2", id: pending.id, allow: false });
+  assert.equal((await next("r2", "text")).text, "second:deny");
+  await next("r2", "end");
+  const sent = JSON.parse(fs.readFileSync(home + "/steers", "utf8"));
+  assert.equal(sent.origin.kind, "human");
+  assert.ok(sent.uuid && sent.uuid !== steer.id);
+});
+
+test("losing Claude after a steering request never releases a successful run", async (t) => {
+  const { write, next, events } = interactiveCLI(t, { prompt: "steer-test" });
+  await next("r1", "session");
+  write({ run: "r1", id: "lost-send", steer: "lost" });
+  await next("r1", "steered");
+  assert.equal((await next("r1", "text")).text, "original");
+  assert.equal((await next("r1", "text")).text, "\n");
+  assert.match((await next("r1", "text")).text, /did not confirm/);
+  assert.equal((await events.next()).done, true);
+});
+
+test("stopping while Claude has a pending correction reports uncertainty", async (t) => {
+  const { write, next } = interactiveCLI(t, { prompt: "steer-test" });
+  await next("r1", "session");
+  write({ run: "r1", id: "hold-send", steer: "hold" });
+  await next("r1", "steered");
+  assert.equal((await next("r1", "text")).text, "original");
+  assert.equal((await next("r1", "text")).text, "\n");
+  write({ run: "r1", stop: true });
+  assert.match((await next("r1", "text")).text, /did not confirm/);
+  assert.equal((await next("r1", "end")).status, "failed");
 });
 
 test("closing a warm bridge releases the query and CLI", async (t) => {
@@ -485,7 +628,7 @@ test("Claude Code delegates settings, credentials and model to the installed CLI
   assert.ok(first.args.includes("--strict-mcp-config"));
   assert.ok(first.args.includes("--permission-mode=default"));
   assert.ok(first.args.includes("--permission-prompt-tool=stdio"));
-  assert.ok(!first.args.some((arg) => /^--(model|resume)(=|$)/.test(arg)));
+  assert.ok(!first.args.some((arg) => /^--(model|effort|resume)(=|$)/.test(arg)));
 
   Object.assign(env, {
     CLAUDE_CODE_USE_BEDROCK: "1",
@@ -497,7 +640,6 @@ test("Claude Code delegates settings, credentials and model to the installed CLI
   const events = await runCLI(t, fixture, {
     provider: "claude-code",
     resume: "fixture",
-    model: "ignored",
   });
   const second = launch();
   assert.equal(second.bedrock, "1");
@@ -510,6 +652,59 @@ test("Claude Code delegates settings, credentials and model to the installed CLI
   assert.ok(
     !JSON.stringify([events, second.args]).includes(env.AWS_SESSION_TOKEN),
   );
+});
+
+test("Claude Code resumes with an explicit model and effort and reports the resolved model", async (t) => {
+  const assistant = (model, parent = null) => ({
+    type: "assistant",
+    parent_tool_use_id: parent,
+    message: { role: "assistant", model, content: [] },
+  });
+  const fixture = cliFixture(t, [
+    { type: "system", subtype: "init", model: "sonnet", session_id: "fixture" },
+    {
+      type: "stream_event",
+      event: { type: "message_start", message: { model: "resolved-sonnet" } },
+    },
+    assistant("resolved-sonnet"),
+    assistant("other", "subagent"),
+    assistant("<synthetic>"),
+  ]);
+  const events = await runCLI(t, fixture, {
+    provider: "claude-code",
+    run: "run-1",
+    resume: "fixture",
+    model: "sonnet",
+    effort: "high",
+  });
+  const { args } = JSON.parse(
+    fs.readFileSync(fixture.home + "/launch.json", "utf8"),
+  );
+  assert.ok(args.includes("--model=sonnet"));
+  assert.ok(args.includes("--effort=high"));
+  assert.ok(args.includes("--resume=fixture"));
+  assert.ok(!args.includes("--fork-session"));
+  assert.deepEqual(
+    events.filter((e) => e.kind === "model"),
+    [
+      { run: "run-1", kind: "model", model: "sonnet" },
+      { run: "run-1", kind: "model", model: "resolved-sonnet" },
+    ],
+  );
+});
+
+test("the Claude Code bridge forks the requested session", async (t) => {
+  const fixture = cliFixture(t);
+  await runCLI(t, fixture, {
+    provider: "claude-code",
+    run: "btw",
+    forkFrom: "parent",
+  });
+  const { args } = JSON.parse(
+    fs.readFileSync(fixture.home + "/launch.json", "utf8"),
+  );
+  assert.ok(args.includes("--resume=parent"));
+  assert.ok(args.includes("--fork-session"));
 });
 
 test("personal queries use the installed Claude CLI without provider credentials", async (t) => {

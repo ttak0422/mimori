@@ -40,6 +40,9 @@ func endpoint(dir, provider string, create bool) (stateDir, socketPath string, e
 
 func Call(q Request) (Response, error) {
 	var result Response
+	if q.Op == "models" {
+		return listModels(q.Provider, q.Cwd)
+	}
 	if q.Op == "probe" {
 		switch q.Provider {
 		case "codex":
@@ -163,7 +166,7 @@ func Serve(dir, provider string) error {
 				m.Lock()
 				busy := false
 				for _, s := range m.threads {
-					if s.active != nil {
+					if s.active != nil || len(s.queue) > 0 {
 						busy = true
 						break
 					}

@@ -59,6 +59,7 @@ func TestAppServer(t *testing.T) {
 			type data struct {
 				Thread struct{ ID string }
 				Turn   struct{ ID, Status string }
+				TurnID string
 			}
 			read := func() Frame {
 				f, err := p.Receive()
@@ -117,6 +118,10 @@ func TestAppServer(t *testing.T) {
 			case <-started:
 			case <-ctx.Done():
 				t.Fatal("no local request")
+			}
+			receipt := call("turn/steer", `{"threadId":"`+thread+`","expectedTurnId":"`+turn+`","input":[{"type":"text","text":"correct the fixture"}]}`)
+			if receipt.TurnID != turn {
+				t.Fatal("steer did not target the same turn")
 			}
 			call("turn/interrupt", `{"threadId":"`+thread+`","turnId":"`+turn+`"}`)
 			for !ended {
