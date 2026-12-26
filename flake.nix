@@ -20,10 +20,10 @@
           '';
           claude = pkgs.buildNpmPackage {
             pname = "mimori-claude";
-            version = "0.3.346";
+            version = "0.3.358";
             src = ./providers/claude;
             nodejs = node;
-            npmDepsHash = "sha256-UE0mb0irxcm0uS7srFiDK+SODV6ryQeOsrbvTVdtq3w=";
+            npmDepsHash = "sha256-WLtB+pjdPePfoxsYWYIUHYvv9AnmNOntCeHEJTSJmIs=";
             npmFlags = [ "--ignore-scripts" ];
             dontNpmBuild = true;
             installPhase = ''
@@ -35,7 +35,7 @@
             pname = "mimori-goda";
             version = "2.0.0-dev";
             src = self;
-            vendorHash = "sha256-fVb7AGbi3DLDGLXHEwJDNglA1ctQVVSOx/FdUCDbCSk=";
+            vendorHash = "sha256-AMbFRn2nKjOwn9gBFnQS05uGnsFkU8ziU0IPFJ71rFY=";
             subPackages = [ "cmd/mimori-goda" "cmd/mimori" ];
             passthru.hasWork = true;
             meta.mainProgram = "mimori-goda";
@@ -71,8 +71,8 @@
           goda = pkgs.fetchFromGitHub {
             owner = "Shougo";
             repo = "goda.vim";
-            rev = "dbaf180e128608146ab0e4176860b5f7ed15a90e";
-            hash = "sha256-O/DGGOWdCVQSFoZ2KH0WYALdYpQ3AUvuwv+UoRkx4Zw=";
+            rev = "2622e97b0f88dc4cf559baafbcea9e6efb4994cc";
+            hash = "sha256-lmJP6NPICFh6kHuFswzcfk4SNt0ZAUWlPsmuv9M7TS8=";
           };
         in {
           inherit (packages) default;
