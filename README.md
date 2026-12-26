@@ -14,7 +14,8 @@ Sessions started outside Mimori remain with their original client.
 ## Try it
 
 Use Neovim 0.12 or later with [goda.vim](https://github.com/Shougo/goda.vim)
-0.12 on the runtime path. From this checkout, build the runtime and
+v0.23.0 on the runtime path to match the Go host and Nix tests.
+From this checkout, build the runtime and
 the editor plugin together.
 
 ```sh
