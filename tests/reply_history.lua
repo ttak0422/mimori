@@ -26,6 +26,11 @@ local function check()
     local text = "You\nquestion\n\ncodex\nfirst answer"
     require("mimori.client").request = function(profile, q, cb)
       if q.Op == "probe" then return cb({}) end
+      if q.Op == "send" and q.ID then
+        assert(q.ID == row.ID and q.Prompt == "draft")
+        text = text .. "\nYou\n" .. q.Prompt .. "\n\ncodex\nreply accepted"
+        return vim.schedule(function() cb({ ID = row.ID, Threads = {row}, Text = text }) end)
+      end
       if q.Op == "send" then
         assert(not q.ID and q.Prompt == "first prompt")
         row = { ID = "two", Title = "Second", Status = "completed", Cwd = vim.env.HOME }
@@ -63,7 +68,7 @@ local function check()
         rows[i] = vim.trim(table.concat(line))
       end
       return {
-        mode = fn.mode(), cursor = api.nvim_win_get_cursor(win), error = vim.v.errmsg,
+        ft = vim.bo.filetype, mode = fn.mode(), cursor = api.nvim_win_get_cursor(win), error = vim.v.errmsg,
         first = fn.screenpos(win, 1, 1).row, height = #rows,
         draft = table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n"),
         display = table.concat(rows, "\n"),
@@ -151,6 +156,30 @@ local function check()
     return run('return vim.bo.filetype == "mimori" and vim.fn.mode() == "n"')
   end, 10))
   expect("idraft<Left><Left>", "second answer")
+
+  local function chat(needle)
+    local s
+    local ready = vim.wait(2000, function()
+      s = run("return screen()")
+      return s.ft == "mimori" and s.mode == "n" and s.display:find(needle, 1, true)
+    end, 10)
+    assert(ready and s.error == "", needle .. " missing from:\n" .. s.display .. s.error)
+    return s.cursor
+  end
+  -- Replying from history resumes following even if the panel saved an
+  -- earlier position. Merely reading older messages leaves it alone.
+  run("stream(...)", ("\nolder messages"):rep(48))
+  vim.rpcrequest(job, "nvim_input", "<Esc>qgg")
+  assert(chat("second answer")[1] == 1)
+  vim.rpcrequest(job, "nvim_input", "i<C-s>")
+  chat("reply accepted")
+  run("stream(...)", "\n" .. ("日本語"):rep(180))
+  run("stream(...)", "最終文字")
+  chat("最終文字")
+  vim.rpcrequest(job, "nvim_input", "gg")
+  assert(chat("second answer")[1] == 1)
+  run("stream(...)", "\nnew output")
+  assert(chat("second answer")[1] == 1)
 end
 
 local ok, why = pcall(check)

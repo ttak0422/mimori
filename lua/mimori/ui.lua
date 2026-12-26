@@ -136,6 +136,10 @@ local function bind(buf, action, key, run, mode)
     { buffer = buf, nowait = true, silent = true, desc = "Mimori " .. action }
   )
 end
+-- A single wrapped line can be taller than the whole panel.
+local function show_latest(win, buf)
+  api.nvim_win_set_cursor(win, { api.nvim_buf_line_count(buf), vim.v.maxcol })
+end
 local function render(buf, lines, highlights, follow)
   if not valid(buf) then
     return
@@ -162,7 +166,7 @@ local function render(buf, lines, highlights, follow)
     api.nvim_buf_set_extmark(buf, ns, line - 1, 0, { end_col = #lines[line], hl_group = hl })
   end
   for win in pairs(windows) do
-    api.nvim_win_set_cursor(win, { #lines, 0 })
+    show_latest(win, buf)
   end
 end
 local function add_text(lines, text)
@@ -726,27 +730,7 @@ local function chat_for(ref)
   return c
 end
 
-function M.open(ref, include_archived)
-  if not ref then
-    all = include_archived or false
-    if not list or not valid(list.buf) then
-      list = { buf = buffer("threads", "mimori-list"), refs = {} }
-      common(list.buf)
-      bind(list.buf, "open", "<CR>", function()
-        local target = selected()
-        if target then
-          M.open(target)
-        end
-      end)
-      bind(list.buf, "toggle_archived", "A", function()
-        M.open(nil, not all)
-      end)
-    end
-    show(list.buf)
-    draw_list(status.snapshot())
-    sync()
-    return
-  end
+local function open_chat(ref, sent)
   if not profiles.by_id[ref.profile] or type(ref.id) ~= "string" or not ref.id:match("^[%w_-]+$") then
     warn("Unknown profile or thread")
     return
@@ -772,11 +756,39 @@ function M.open(ref, include_archived)
     end
     vim.b[c.buf].mimori_parent = status.key(parent.ref)
   end
-  show(c.buf, false, function()
+  local win = show(c.buf, false, function()
     draw_chat(c)
   end)
+  -- Override the saved reading position only once, after the panel has
+  -- restored it. Later updates follow only while still on the last line.
+  if sent then
+    show_latest(win, c.buf)
+  end
   sync()
   status.request(c.ref, { Op = "list" })
+end
+
+function M.open(ref, include_archived)
+  if ref then
+    return open_chat(ref)
+  end
+  all = include_archived or false
+  if not list or not valid(list.buf) then
+    list = { buf = buffer("threads", "mimori-list"), refs = {} }
+    common(list.buf)
+    bind(list.buf, "open", "<CR>", function()
+      local target = selected()
+      if target then
+        M.open(target)
+      end
+    end)
+    bind(list.buf, "toggle_archived", "A", function()
+      M.open(nil, not all)
+    end)
+  end
+  show(list.buf)
+  draw_list(status.snapshot())
+  sync()
 end
 
 local function set_profile(d, profile, retry)
@@ -1120,26 +1132,24 @@ local function send(d, steer)
     drafts[d.key] = nil
     local focus = api.nvim_get_current_win() == win and api.nvim_get_current_buf() == d.buf
     local ref = { profile = d.profile.id, id = result.ID }
+    local function resume()
+      open_chat(ref, true)
+    end
     local reuse = opts.split == "tab" or d.btw or not d.ref
+    if focus then
+      vim.cmd.stopinsert()
+    end
     if panel then
-      if focus then
-        vim.cmd.stopinsert()
-      end
-      panel.sent(d.buf, function()
-        M.open(ref)
-      end)
-    elseif focus then
-      vim.cmd("stopinsert")
+      panel.sent(d.buf, resume)
+    elseif focus and reuse then
       -- Reuse the session window before deleting the new draft.
-      if reuse then
-        M.open(ref)
-      end
+      resume()
     end
     if valid(d.buf) then
       api.nvim_buf_delete(d.buf, { force = true })
     end
     if not panel and focus and not reuse then
-      M.open(ref)
+      resume()
     end
   end)
 end
