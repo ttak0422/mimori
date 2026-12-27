@@ -29,10 +29,11 @@ results. Narrow the query when more matches are available.
 | Enter | Inspect a result, follow a reference or open the original |
 | `s`, `r` | Search this service or refresh this view |
 | `-`, `q` | Go back one page or return to the source view |
-| `a` | Append the item, current comment or visual selection to the draft |
+| `a` | Append the item, current comment, failed log or visual selection to the draft |
 | `l`, `L` | Link the item or the originating saved session to Work |
 | `W`, `n`, `x` | List Work, create a record there or confirm detaching a reference |
-| `w` | Toggle PR watching |
+| `w`, `gL` | Toggle PR watching or load a failed GitHub Actions job on the selected row |
+| `p` | Preview a GitHub write on a PR, issue or checked out branch |
 
 Enter on a Track detail opens the local file in a separate tab. A worktree
 opens in a new tab with its own working directory. An inline review comment
@@ -41,7 +42,7 @@ Uncommitted changes can shift that line. Other remote details open an HTTPS
 link. Refresh after switching checkouts or editing a note.
 
 Quotes include the source and its identifier. The draft remains editable.
-Review private text and paths before sending. Quotes above the
+Review private text, paths and log output before sending. Quotes above the
 64 KiB draft limit require a smaller visual selection. Service content
 never triggers automatic replies or edits.
 
@@ -109,14 +110,31 @@ Use `w` on an open or draft PR to check that PR every minute while the
 view is visible. Changes to the head, state, checks, review decision or
 discussion trigger a notification. Watching stops on navigation, a hidden
 view, a failed lookup, a closed or merged PR, or editor exit. Inline review
-comments include up to the latest 100 updates.
+comments include up to the latest 100 updates. `gL` checks the job's
+repository and head, then shows up to the last 128 KiB of failed steps.
+
+Use `p` to comment, reply to an inline review comment, review a PR,
+approve, request changes, or close or reopen an issue. On a worktree
+it creates a draft PR against the repository default branch. The published
+branch must match the local commit. Push any new commits separately.
+Review the account, target, revision and text in the confirmation dialog.
+Cancel is the default. Other services are read-only.
+
+For scripts, `mimori github prepare [PR_OR_ISSUE_URL]` returns the plan.
+Omit the URL for the checked out branch. Give `mimori github publish --confirm`
+one JSON object on stdin containing the original `plan`, an `action` and
+any required fields. Actions are `comment`, `reply` (with `reply_to`),
+`review`, `request-changes`, `approve`, `close-issue`, `reopen-issue` and
+`create-pr` (with `title`). Include `body` for comments, replies, review
+comments and change requests. The CLI rechecks the plan before making a
+single write. If the result is uncertain, inspect GitHub before retrying.
 
 ## Lua integration
 
 ```lua
 require("mimori").setup({
   context = { track_vault = "research", watch_interval = 60000 },
-  keys = { context = "C" },
+  keys = { context = "C", context_publish = false },
 })
 require("mimori").context({ source = "track", query = "release plan" })
 require("mimori").lookup({ source = "github-pr", list = true }, function(result, err)
@@ -128,8 +146,8 @@ end)
 Set the options in your existing setup call. The watch interval is in
 milliseconds with a minimum of 15000. The local key names are `context`,
 `context_search`, `context_work`, `context_add`, `context_attach`,
-`context_session`, `context_detach`, `context_watch`,
-`new`, `open`, `close`, `back` and `refresh`.
+`context_session`, `context_detach`, `context_watch`, `context_log`,
+`context_publish`, `new`, `open`, `close`, `back` and `refresh`.
 Set a key to `false` to disable it. On `User MimoriContextChanged`,
 `require("mimori.context").summary()` returns display metadata for the
 visible item, or nil. Reading a summary makes no network request.

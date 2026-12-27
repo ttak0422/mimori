@@ -188,3 +188,48 @@ func inlineComments(ctx context.Context, i *Item) error {
 	}
 	return nil
 }
+
+// FailedLog reads a single GitHub Actions job selected from the displayed PR.
+// External check links are only for the browser, never input to gh.
+func FailedLog(ctx context.Context, pr, head, check string) (string, error) {
+	u, err := githubTarget("github-pr", pr)
+	if err != nil {
+		return "", err
+	}
+	base := strings.Split(u.Path, "/")
+	repo := base[1] + "/" + base[2]
+	job, err := url.Parse(check)
+	if err != nil || job.Scheme != "https" || job.User != nil || job.Host != u.Host || !sha.MatchString(head) {
+		return "", errors.New("expected a GitHub Actions job link")
+	}
+	parts := strings.Split(job.Path, "/")
+	if len(parts) != 8 || parts[1]+"/"+parts[2] != repo || parts[3] != "actions" || parts[4] != "runs" || !positive(parts[5]) || parts[6] != "job" {
+		return "", errors.New("expected a GitHub Actions job on this repository")
+	}
+	id := parts[7]
+	if !positive(id) {
+		return "", errors.New("invalid job ID")
+	}
+	var result struct {
+		SHA        string `json:"head_sha"`
+		ID         int64
+		Conclusion string
+	}
+	if err = githubRead(ctx, &result, "api", "--hostname", u.Host, "repos/"+repo+"/actions/jobs/"+id); err != nil {
+		return "", err
+	}
+	if result.SHA != head || strconv.FormatInt(result.ID, 10) != id || (result.Conclusion != "failure" && result.Conclusion != "timed_out") {
+		return "", errors.New("job does not match a failed check on the selected revision")
+	}
+	b, err := gh(ctx, nil, "run", "view", "--repo", u.Host+"/"+repo, "--job", id, "--log-failed")
+	if err != nil {
+		return "", err
+	}
+	if len(b) == 0 {
+		return "", errors.New("no failed steps available")
+	}
+	if len(b) > 128<<10 {
+		b = append([]byte("[Earlier output omitted]\n"), b[len(b)-(128<<10):]...)
+	}
+	return string(b), nil
+}

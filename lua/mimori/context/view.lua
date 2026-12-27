@@ -120,6 +120,12 @@ function M.draw(v)
         line("    " .. identify(ref), "MimoriMuted", { ref = ref, work = w })
       end
     end
+  elseif page.kind == "log" then
+    section(page.check.name .. " · " .. page.check.status)
+    line(page.check.url, "MimoriMuted")
+    if page.result then
+      text(page.result.log)
+    end
   elseif page.result then
     for _, warning in ipairs(page.result.warnings or {}) do
       line(warning, "MimoriWaiting")

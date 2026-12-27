@@ -10,7 +10,7 @@ function M.setup(opts)
   cli = config.cli or (dir and dir ~= "." and vim.fs.joinpath(dir, "mimori") or "mimori")
 end
 
-function M.run(args, cwd, done)
+function M.run(args, cwd, done, input)
   local argv = { cli }
   vim.list_extend(argv, args)
   local ok, proc = pcall(
@@ -19,6 +19,7 @@ function M.run(args, cwd, done)
     {
       cwd = cwd,
       env = config.env,
+      stdin = input,
       timeout = 23000,
       text = true,
     },

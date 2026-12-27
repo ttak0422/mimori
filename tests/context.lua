@@ -35,8 +35,16 @@ if test -f "$TEST_VAULT/fail"; then echo offline >&2; exit 1; fi
 case "$1" in
   pr)
     printf '%s\n' '{"number":12,"url":"https://github.com/owner/repo/pull/12","state":"OPEN","title":"Login","body":"Details","headRefOid":"1234567890abcdef1234567890abcdef12345678","reviewDecision":"CHANGES_REQUESTED","statusCheckRollup":[{"name":"lint","detailsUrl":"https://github.com/owner/repo/actions/runs/22/job/33","conclusion":"FAILURE"}]}' ;;
+  run) printf 'Step failed on line 42';;
   api)
     case "$4" in
+      user) echo '{"login":"fixture"}';;
+      repos/owner/repo/actions/jobs/33) echo '{"id":33,"head_sha":"1234567890abcdef1234567890abcdef12345678","conclusion":"failure"}';;
+      --method)
+        test "$5" = POST
+        test "$6" = repos/owner/repo/issues/12/comments
+        cat > "$TEST_VAULT/publish"
+        echo '{"html_url":"https://github.com/owner/repo/pull/12#issuecomment-4"}';;
       *) printf '%s\n' '[{"id":14,"user":{"login":"Pat"},"body":"Whitespace","path":"main.go","line":10}]';;
     esac;;
   issue) printf '%s\n' '[{"number":3,"title":"Report","url":"https://github.com/owner/repo/issues/3","state":"OPEN"}]';;
@@ -232,6 +240,43 @@ expect("Login")
 key("a")
 assert(vim.bo.filetype == "mimori-input" and body():find("lint · FAILURE", 1, true), body())
 assert(body(file) == "unsaved")
+-- A log is a separate view. Publishing requires explicit confirmation,
+-- and a changed actor or head is rejected again by the CLI.
+key("C")
+vim.cmd("MimoriPR")
+expect("Login")
+select_row("FAILURE  lint")
+key("gL")
+expect("Step failed on line 42")
+key("-")
+expect("CHANGES_REQUESTED")
+local confirmations = 0
+vim.ui.select = function(items, _, choose)
+  assert(vim.tbl_contains(items, "comment"))
+  choose("comment")
+end
+vim.ui.input = function(_, done)
+  done("fixture text")
+end
+fn.confirm = function(prompt, _, default)
+  assert(prompt:find("@fixture", 1, true) and prompt:find("fixture text", 1, true) and default == 2, prompt)
+  confirmations = confirmations + 1
+  return confirmations == 1 and 2 or 1
+end
+key("p")
+wait(function()
+  return confirmations == 1
+end)
+assert(fn.filereadable(vault .. "/publish") == 0)
+key("p")
+wait(function()
+  return table.concat(warnings):find("issuecomment-4", 1, true)
+end)
+assert(vim.json.decode(fn.readfile(vault .. "/publish")[1]).body == "fixture text")
+wait(function()
+  return not body():find("Refreshing")
+end)
+assert(confirmations == 2)
 vim.cmd("MimoriContext track 101")
 expect("Body text")
 local delayed
@@ -264,7 +309,32 @@ pending[2]({ items = { { source = "github-pr", target = "https://github.com/a/b/
 pending[1](nil, "Late error")
 assert(body():find("New result") and not body():find("Late error"))
 backend.lookup = saved
+-- Starting a new read while a write is pending must render the new page.
 local run = backend.run
+local publish
+backend.run = function(args, cwd, done, input)
+  if args[1] == "github" and args[2] == "publish" then
+    publish = done
+    return
+  end
+  return run(args, cwd, done, input)
+end
+vim.ui.select = function(_, _, choose)
+  choose("comment")
+end
+vim.cmd("MimoriPR")
+expect("Login")
+key("p")
+wait(function()
+  return publish
+end)
+key("W")
+expect("Current")
+publish(nil, "Unconfirmed write")
+assert(body():find("Current") and not body():find("Unconfirmed"))
+key("-")
+assert(body():find("Verify the remote state") and require("mimori.context").summary().stale)
+backend.run = run
 local disabled
 backend.setup({ state_dir = state, binary = cli, context = { track_vault = false } })
 backend.run = function()
