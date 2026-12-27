@@ -44,6 +44,7 @@ local function ready(v)
     and not v.loading
     and not v.page.error
     and not v.writing
+    and not v.preparing
 end
 
 local function changed()
@@ -158,7 +159,7 @@ end
 
 refresh = function(v, background)
   local page = v.page
-  if page.kind == "home" or v.loading or (page.result and v.writing) then
+  if page.kind == "home" or v.loading or (page.result and (v.writing or v.preparing)) then
     return
   end
   local ticket = {}
@@ -227,7 +228,19 @@ refresh = function(v, background)
       cursor(v, item and 1 or nil)
     end
   end
-  if page.kind == "work" then
+  if page.kind == "log" then
+    local source = page.source
+    v.process = client.run(
+      { "github", "logs", source.target, source.head, page.check.url },
+      v.host.cwd,
+      function(result, err)
+        if not result or not result.log then
+          return receive(nil, err or "Missing job log")
+        end
+        receive({ items = {}, log = result.log })
+      end
+    )
+  elseif page.kind == "work" then
     v.process = client.work("list", { project = page.project }, receive)
   else
     v.process = client.lookup(vim.tbl_extend("force", page.query, { cwd = v.host.cwd }), receive)
@@ -415,7 +428,7 @@ local function detach(v)
 end
 
 local function quote(v, visual)
-  local item = v.page.item
+  local item = v.page.item or v.page.source
   if not ready(v) or not item then
     return warn("Open a current item first")
   end
@@ -424,6 +437,9 @@ local function quote(v, visual)
     excerpt = table.concat(vim.fn.getregion(vim.fn.getpos("v"), vim.fn.getpos("."), { type = vim.fn.mode() }), "\n")
     vim.cmd("normal! " .. vim.keycode("<Esc>"))
   else
+    if v.page.kind == "log" then
+      excerpt = v.page.check.name .. " · " .. v.page.check.status .. "\n" .. v.page.result.log
+    end
     local c = row(v).comment
     if c then
       excerpt = (c.author or "") .. "  " .. (c.path or "") .. "\n" .. (c.body or "")
@@ -434,6 +450,45 @@ local function quote(v, visual)
     return warn("Select a smaller excerpt. Draft retained.")
   end
   v.host.add(text)
+end
+
+local function can_publish(item)
+  return item and (item.source == "github-pr" or item.source == "github-issue" or item.source == "worktree")
+end
+
+local function publish(v)
+  local page, item = v.page, v.page.item
+  if not ready(v) or not can_publish(item) then
+    return warn("Open a GitHub item or worktree to publish")
+  end
+  stop_watch(v)
+  local selected = row(v).comment
+  require("mimori.context.github").start(v, selected, function()
+    return ready(v) and v.page == page and v.page.item == item
+  end, function(failure)
+    -- The user can navigate during the write. Keep the outcome on the
+    -- original page even if it has since moved into navigation history.
+    if failure then
+      page.error = "Verify the remote state before another write."
+    else
+      page.result, page.item = nil, nil
+    end
+    if alive(v) and v.page == page then
+      if failure then
+        draw(v)
+      else
+        refresh(v)
+      end
+    end
+  end)
+end
+
+local function logs(v)
+  local item, check = v.page.item, row(v).check
+  if not ready(v) or not item or item.source ~= "github-pr" or not item.head or not check or not check.url then
+    return warn("Select a failed GitHub Actions check")
+  end
+  navigate(v, { kind = "log", source = item, check = check })
 end
 
 local function install(v)
@@ -473,6 +528,12 @@ local function install(v)
   bind("context_detach", "x", function()
     detach(v)
   end)
+  bind("context_publish", "p", function()
+    publish(v)
+  end)
+  bind("context_log", "gL", function()
+    logs(v)
+  end)
   bind("context_watch", "w", function()
     watch(v)
   end)
@@ -489,12 +550,18 @@ local function install(v)
   v.hints = function()
     local hint = v.host.hint
     local h = hint("open", "<CR>", "open")
-    if v.page.item then
+    if v.page.kind == "log" then
+      h = hint("context_add", "a", "draft")
+    elseif v.page.item then
       h = h .. hint("context_add", "a", "draft") .. hint("context_attach", "l", "link")
       if v.page.item.source ~= "worktree" then
         h = h .. hint("context_search", "s", "search")
       end
+      if can_publish(v.page.item) then
+        h = h .. hint("context_publish", "p", "publish")
+      end
       if v.page.item.source == "github-pr" then
+        h = h .. hint("context_log", "gL", "log")
         h = h .. hint("context_watch", "w", v.watching and "stop" or "watch")
       end
     elseif v.page.kind == "work" then
