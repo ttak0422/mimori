@@ -284,6 +284,9 @@ to return to its parent. The main editing windows keep their files.
 | --- | --- |
 | `:Mimori`, `:MimoriAll` | Open the list of active and recent threads, or include archived threads. |
 | `:MimoriWork [project]` | View work recorded by the CLI across threads, optionally filtered by project. |
+| `:MimoriContext [source] [target]` | Browse worktrees, pull requests, issues and knowledge. Press `C` in a conversation or draft to keep it as the destination. |
+| `:MimoriPR [number or URL]`, `:MimoriIssue [number or URL]` | Inspect the current GitHub PR or list issues. Supply a number or URL to go directly to one. |
+| `:MimoriTrack [query]` | Search the selected Track vault and read saved notes. |
 | `:MimoriNew [text]` | Open a draft for the current directory. A range appends the selected lines. Nothing is sent yet. |
 | `:MimoriSend [text]` | Draft a reply. With a line range, include the selected code from a project file. |
 | `:MimoriProfile` | Pick the profile for new threads. In a new draft it also changes that draft's target. |
@@ -335,6 +338,16 @@ commands on the current line.
 The default highlight links are `MimoriRunning`, `MimoriWaiting`, `MimoriDone`,
 `MimoriError`, `MimoriMuted` and `MimoriRole`. Restart Neovim to change the
 configured state directory or bindings.
+
+## Bringing context into a thread
+
+Press `C` in a draft, choose **Knowledge → Track**, enter a search term
+and press Enter on a result. Press `a` to append a quote to your unsent
+draft. To keep a reference for later, press `l` on the detail page and
+choose a Work record. Open its link with Enter in `:MimoriWork`.
+
+The [context guide](docs/context.md) covers GitHub, Bitbucket, Linear,
+Jira, Track, Confluence, Git worktrees, account settings and the CLI.
 
 ## Recording work
 
