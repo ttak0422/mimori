@@ -25,6 +25,7 @@ func (r Reference) Same(other Reference) bool {
 }
 
 var (
+	repoPath    = regexp.MustCompile("^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$")
 	remotePaths = map[string]*regexp.Regexp{
 		"github-pr":    regexp.MustCompile("^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/pull/[1-9][0-9]*$"),
 		"github-issue": regexp.MustCompile("^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/issues/[1-9][0-9]*$"),
@@ -78,6 +79,11 @@ func (r Reference) Validate() error {
 
 func absolute(s string) bool {
 	return filepath.IsAbs(s) && filepath.Clean(s) == s
+}
+
+// GitHubRepository accepts a repository root for creating a draft PR.
+func GitHubRepository(raw string) (*url.URL, error) {
+	return httpsURL(raw, repoPath)
 }
 
 func httpsURL(raw string, pattern *regexp.Regexp) (*url.URL, error) {

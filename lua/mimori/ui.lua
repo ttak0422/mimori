@@ -3,6 +3,7 @@
 local api, fn = vim.api, vim.fn
 local client = require("mimori.client")
 local composer = require("mimori.composer")
+local context = require("mimori.context")
 local layout = require("mimori.layout")
 local models = require("mimori.models")
 local profiles = require("mimori.profiles")
@@ -68,7 +69,10 @@ local function style(win, buf)
   wo.wrap, wo.linebreak, wo.number, wo.relativenumber, wo.signcolumn = true, true, false, false, "no"
   wo.cursorline = vim.bo[buf].filetype == "mimori-list"
   local title
-  if panel and wo.cursorline then
+  if vim.bo[buf].filetype == "mimori-context" then
+    title = panel and "Context" or "Mimori · Context"
+    wo.cursorline = true
+  elseif panel and wo.cursorline then
     title = all and "All sessions" or "Sessions"
   elseif panel and vim.bo[buf].filetype == "mimori-work" then
     title = "Work"
@@ -181,7 +185,9 @@ function M.list_work(project, done)
 end
 
 function M.refresh()
-  if work and work.buf == api.nvim_get_current_buf() then
+  if context.refresh() then
+    return
+  elseif work and work.buf == api.nvim_get_current_buf() then
     M.work(work.project)
   else
     status.refresh()
@@ -189,6 +195,7 @@ function M.refresh()
 end
 
 local function draw_work(view, err)
+  view.targets = {}
   local lines = { view.project == "" and "All projects" or clean(view.project) }
   local marks = { [1] = "MimoriRole" }
   local function line(text, hl)
@@ -212,6 +219,21 @@ local function draw_work(view, err)
     end
     for _, session in ipairs(w.sessions) do
       line("  " .. session.provider .. "  ·  " .. session.id, "MimoriMuted")
+      if not err then
+        view.targets[#lines] = { profile = session.provider, id = session.id }
+      end
+    end
+    for _, ref in ipairs(w.references or {}) do
+      line("  " .. ref.source .. "  ·  " .. (ref.title or ref.target), "MimoriRole")
+      if not err then
+        view.targets[#lines] = ref
+      end
+      if ref.title or ref.vault then
+        line("    " .. (ref.vault and ref.vault .. "  ·  " or "") .. ref.target, "MimoriMuted")
+        if not err then
+          view.targets[#lines] = ref
+        end
+      end
     end
     for _, activity in ipairs(w.recent) do
       line("  " .. activity.kind .. "  ·  " .. activity.text, "MimoriMuted")
@@ -229,6 +251,17 @@ function M.work(project)
     end
     bind(work.buf, "close", "q", hide)
     bind(work.buf, "refresh", "r", M.refresh)
+    bind(work.buf, "context", "C", function()
+      M.context({ kind = "work", project = work.project })
+    end)
+    bind(work.buf, "open", "<CR>", function()
+      local r = work.targets[api.nvim_win_get_cursor(0)[1]]
+      if r and r.profile then
+        M.open(r)
+      elseif r then
+        M.context({ source = r.source, target = r.target, vault = r.vault })
+      end
+    end)
     api.nvim_create_autocmd("BufWipeout", {
       buffer = work.buf,
       once = true,
@@ -565,6 +598,7 @@ function M.stop()
   action("stop")
 end
 local function common(buf)
+  bind(buf, "context", "C", M.context)
   bind(buf, "close", "q", hide)
   bind(buf, "refresh", "r", status.refresh)
   bind(buf, "new", "n", function()
@@ -1343,6 +1377,7 @@ compose = function(ref, profile, text, cwd, options)
     end
     bind(d.buf, "mode", "P", M.mode)
     bind(d.buf, "commands", "?", M.commands)
+    bind(d.buf, "context", "C", M.context)
     if voice.enabled() then
       bind(d.buf, "voice", "<F8>", M.voice, { "n", "i" })
     end
@@ -1562,6 +1597,72 @@ local function append(d, text)
   vim.cmd("startinsert!")
 end
 
+function M.context(request)
+  local d, ref = current_draft(), selected()
+  local t = ref and status.find(ref)
+  local original = api.nvim_get_current_buf()
+  local cwd = d and d.cwd or t and t.cwd or fn.getcwd()
+  local key = panel and "panel" or layout.new_key()
+  local from_work = work and work.buf == original and work.project
+  local function back()
+    if d and drafts[d.key] == d and valid(d.buf) then
+      if d.ref and not panel then
+        M.open(d.ref)
+      end
+      compose(d.ref, d.profile, nil, d.cwd, { key = d.key, btw = d.btw })
+    elseif list and list.buf == original then
+      M.open(nil, all)
+    elseif ref and status.find(ref) then
+      M.open(ref)
+    elseif from_work then
+      M.work(from_work)
+    else
+      hide()
+    end
+  end
+  vim.cmd.stopinsert()
+  context.open({
+    key = key,
+    cwd = cwd,
+    ref = ref or (d and not d.btw and d.ref),
+    buffer = buffer,
+    show = show,
+    render = render,
+    bind = bind,
+    hint = hint,
+    close = back,
+    work = M.work,
+    session = M.open,
+    add = function(text)
+      if d then
+        if drafts[d.key] ~= d or not valid(d.buf) or d.busy or d.picker or not vim.bo[d.buf].modifiable then
+          return warn("Original draft unavailable")
+        end
+        back()
+        return append(d, text)
+      elseif ref then
+        if not status.find(ref) then
+          return warn("Original thread unavailable")
+        end
+        M.open(ref)
+        return append(reply_draft(ref), text)
+      end
+      local pending = drafts[layout.new_key()]
+      if pending and valid(pending.buf) then
+        if pending.cwd ~= cwd then
+          return warn("Existing draft belongs to another directory")
+        end
+        compose(nil, pending.profile, nil, cwd, { key = pending.key })
+        return append(pending, text)
+      end
+      if fn.getcwd() ~= cwd then
+        return warn("Working directory changed. Reopen the context.")
+      end
+      M.new(text)
+    end,
+  }, request)
+end
+
 function M.quote(ref)
   local region = fn.getregion(fn.getpos("v"), fn.getpos("."), { type = fn.mode() })
   vim.cmd("normal! " .. vim.keycode("<Esc>"))
@@ -1689,6 +1790,7 @@ function M.profile()
   end)
 end
 function M.close()
+  context.close()
   voice.cancel()
   if group then
     api.nvim_del_augroup_by_id(group)
@@ -1702,6 +1804,7 @@ end
 function M.setup(config)
   M.close()
   opts = config
+  context.setup(config)
   group = api.nvim_create_augroup("MimoriUI", { clear = true })
   voice.setup(opts.voice, group, header)
   panel = opts.panel and require("mimori.panel").new(opts.panel, group)
