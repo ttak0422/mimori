@@ -9,6 +9,15 @@
         let
           pkgs = import nixpkgs { inherit system; };
           node = pkgs.nodejs_24;
+          voice = pkgs.runCommand "mimori-voice" {
+            nativeBuildInputs = [ pkgs.swift ];
+            buildInputs = [ pkgs.apple-sdk_26 ];
+          } ''
+            export HOME="$TMPDIR"
+            # Nix supplies Swift's system library stubs separately from the SDK.
+            swiftc -O -target arm64-apple-macosx26.0 -L${pkgs.swift}/lib ${./voice}/main.swift -o "$out" \
+              -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker ${./voice}/Info.plist
+          '';
           claude = pkgs.buildNpmPackage {
             pname = "mimori-claude";
             version = "0.3.346";
@@ -41,9 +50,14 @@
           neovim = pkgs.runCommand "mimori-nvim" {
             passthru.hasToggle = true;
             passthru.hasPanel = true;
+            passthru.hasVoice = true;
           } ''
             mkdir -p "$out"
             cp -R ${./lua} "$out/lua"
+            ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+              mkdir -p "$out/libexec"
+              ln -s ${voice} "$out/libexec/mimori-voice"
+            ''}
           '';
           default = runtime;
           # Keep existing build commands working without selecting a harness.
@@ -71,6 +85,7 @@
             nvim -u NONE -i NONE -n --headless -l ${./tests/changes.lua} ${packages.neovim}
             nvim -u NONE -i NONE -n --headless -l ${./tests/workflow.lua} ${packages.neovim}
             nvim -u NONE -i NONE -n --headless -l ${./tests/completion.lua} ${packages.neovim}
+            nvim -u NONE -i NONE -n --headless -l ${./tests/voice.lua} ${packages.neovim}
             python3 ${./tests/e2e}/run.py ${packages.default}/bin/mimori-goda ${goda} ${packages.neovim} \
               --with-claude --work-cli ${packages.default}/bin/mimori
             touch "$out"

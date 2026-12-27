@@ -12,6 +12,7 @@ M.list_work = ui.list_work
 M.model = ui.model
 M.rename = ui.rename
 M.steer = ui.steer
+M.voice = ui.voice
 M.commands, M.file, M.mode, M.queue, M.diff, M.terminal = ui.commands, ui.file, ui.mode, ui.queue, ui.diff, ui.terminal
 local function highlights()
   for name, link in pairs({
@@ -102,6 +103,9 @@ function M.setup(config)
   })
   command("Queue", M.queue)
   command("Steer", M.steer)
+  command("Voice", function(_, c)
+    M.voice(c.bang)
+  end, { bang = true })
   command("Diff", M.diff)
   command("Terminal", M.terminal)
   command("Model", M.model, { nargs = "?" })

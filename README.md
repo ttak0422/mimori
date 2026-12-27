@@ -86,6 +86,40 @@ to open the working file, Backspace for the file list, `r` to refresh and
 or fall back to ripgrep outside a repository. Set `completion = false`
 to disable automatic menus and keep explicit commands.
 
+### Dictating a prompt
+
+On an Apple silicon Mac with macOS 26 or later, the Nix Neovim package
+includes a local Apple Speech recorder. In a new draft, a reply or a
+`/btw` draft, press **F8** in insert or normal mode. You can also type
+`/voice` on its own line and press Enter. Allow microphone access when
+macOS asks. Wait for **● Recording** before speaking.
+
+Press **F8** again to stop. The transcript appears where you started
+dictating. You can keep typing while you speak. Review the result and
+press Ctrl-S to send it. Sending and steering wait for you to finish or
+cancel voice input. To discard the recording and keep your edits, run
+`:MimoriVoice!` or leave the draft window. Recording stops after five
+minutes.
+
+The recorder uses the Mac's current locale by default. macOS may download
+the language model on first use. Recognition runs on the Mac without an
+API key or an agent request. Mimori keeps the audio in memory and sends
+only your edited text when you submit. To choose Japanese or change the
+shortcut, add these options to `setup`.
+
+```lua
+voice = { locale = "ja-JP" },
+keys = { voice = "<F6>" },
+```
+
+Use `keys.voice = false` to keep only the commands or `voice = false` to
+disable dictation. On other systems you can supply a trusted recorder
+with `voice = { command = { "/absolute/path/to/recorder" } }`. Mimori runs
+the argument list directly. The recorder writes `recording` on a line to
+stderr when ready, reads `stop` on stdin and exits successfully with the
+final UTF-8 transcript on stdout. On failure, it exits nonzero with an
+error on stderr. A custom recorder controls where its audio is processed.
+
 ### Steering and queued follow-ups
 
 During an active turn, press Ctrl-Enter in insert or normal mode in a
@@ -256,6 +290,7 @@ to return to its parent. The main editing windows keep their files.
 | `:MimoriModel [id]` | Pick a model and effort for a draft or reply, or set the model ID directly. |
 | `:MimoriRename [name]` | Name a draft or rename the open or selected session. |
 | `:MimoriCommands`, `:MimoriFile` | Choose a local command or a project file to reference. |
+| `:MimoriVoice[!]` | Start or stop dictation in a draft. From a thread, open a reply. Use `!` to cancel. |
 | `:MimoriMode [plan\|default]` | Set the mode for the next send, or toggle it with `P`. |
 | `:MimoriQueue`, `:MimoriDiff`, `:MimoriTerminal` | Manage follow-ups, review the current checkout or open a shell in the session directory. |
 | `:MimoriSteer` | Send the current reply to the running turn. In the conversation, send the first queued message to that turn. |
@@ -292,7 +327,7 @@ To open beside your code, change `split` from `tab` to `below`, `above`,
 `send` (normal Enter), `profile`, `model`, `close`, `refresh`, `new`, `pin`, `archive`,
 `read`, `open`, `toggle_archived`, `reply`, `list`, `allow`, `deny`, `commands`,
 `mode`, `implement`, `queue`, `steer`, `diff`, `terminal`, `quote`, `changes_add`,
-`changes_prev`, `changes_next`, `history_up` and `history_down`.
+`changes_prev`, `changes_next`, `voice`, `history_up` and `history_down`.
 Set `keys.slash_btw = false` to disable insert-mode Enter for `/btw`.
 Setting `keys.slash_model = false` keeps insert-mode Enter unmapped unless
 you explicitly enable `keys.slash_btw`. The send key still recognizes both
@@ -422,6 +457,8 @@ processes. They cover approvals, questions, reconnection, pinning, archiving,
 history, process reuse, resume, interruption, steering, branching, Plan mode, queued
 follow-ups and work updates from the CLI. Separate tests use interactive
 completion, temporary Git repositories and a local shell for review and quoting.
+The voice tests use a simulated recorder to check insertion, cancellation
+and send guards without accessing a microphone.
 Run `go test -race ./...` for the CLI, storage and daemon.
 The [Codex and Claude Code tests](providers/README.md#verification) use
 local fixtures and require no paid model requests.
