@@ -1,6 +1,7 @@
 -- Only the draft owns completion. Never read file contents or change the
 -- editor's global completion settings to offer a workspace reference.
 local api, fn = vim.api, vim.fn
+local voice = require("mimori.voice")
 local M = {}
 local commands = {
   { "/model", "Choose model and reasoning effort", argument = true },
@@ -10,6 +11,7 @@ local commands = {
   { "/default", "Return to implementation", argument = true },
   { "/btw", "Ask in a separate conversation", argument = true },
   { "/file", "Insert a project file reference" },
+  { "/voice", "Start or stop voice input" },
   { "/diff", "Review local changes" },
   { "/terminal", "Open the workspace terminal" },
   { "/queue", "Manage follow-up messages" },
@@ -23,6 +25,7 @@ local function available(d)
     local modern = d.profile and not d.profile.legacy
     if
       name == "/file"
+      or (name == "/voice" and voice.enabled())
       or name == naming
       or name == "/diff"
       or name == "/terminal"
@@ -47,7 +50,7 @@ function M.command(line)
   end
   for _, item in ipairs(commands) do
     local name = item[1]
-    if line == name then
+    if line == name and (name ~= "/voice" or voice.enabled()) then
       return name, ""
     end
     if item.argument and vim.startswith(line, name) then

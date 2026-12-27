@@ -9,6 +9,7 @@ local profiles = require("mimori.profiles")
 local queue = require("mimori.queue")
 local input_view = require("mimori.scrollback")
 local status = require("mimori.status")
+local voice = require("mimori.voice")
 local M = {}
 local opts, list, all, release, group, work
 local chats, drafts = {}, {}
@@ -860,10 +861,15 @@ header = function(d)
   if not d.ref and opts.keys.profile ~= false then
     text = text .. "  ·  " .. (opts.keys.profile or "H") .. " harness"
   end
+  if d.voice then
+    text = voice.label(d.voice, opts.keys.voice)
+  end
   vim.b[d.buf].mimori_header = text
   for _, w in ipairs(fn.win_findbuf(d.buf)) do
     local bar = text
-    if panel then
+    if d.voice then
+      bar = status.truncate(text, api.nvim_win_get_width(w))
+    elseif panel then
       local title = d.title or (d.btw and "New BTW") or (target and target.title) or "New session"
       bar = session_bar(w, title, model)
     elseif not d.ref then
@@ -877,6 +883,9 @@ header = function(d)
     end
     if not d.ref then
       local hints = { hint("submit", "<C-s>", "send") }
+      if voice.enabled() then
+        table.insert(hints, hint("voice", "<F8>", "voice"))
+      end
       if d.profile and not d.profile.legacy then
         table.insert(hints, "  / commands")
         table.insert(hints, "  @ file")
@@ -885,7 +894,7 @@ header = function(d)
       d.form = {
         label = d.plan and "New thread · Plan" or kind,
         summary = d.picker and "Loading models…" or summary,
-        actions = hints,
+        actions = d.voice and {} or hints,
       }
       input_view.center(w, d.buf, d.form)
     end
@@ -1061,6 +1070,9 @@ function M.mode(mode)
 end
 
 local function send(d, steer)
+  if d.voice then
+    return warn("Finish or cancel voice input before sending")
+  end
   if d.busy or d.picker then
     return
   end
@@ -1181,6 +1193,7 @@ local compose
 local function empty_draft(d)
   return not d.busy
     and not d.picker
+    and not d.voice
     and api.nvim_buf_line_count(d.buf) == 1
     and api.nvim_buf_get_lines(d.buf, 0, 1, false)[1] == ""
 end
@@ -1215,6 +1228,15 @@ local function btw(d, question, keep_line)
 end
 
 local function dispatch(d, cmd, arg, keep_line)
+  if cmd == "/voice" then
+    if not keep_line then
+      api.nvim_set_current_line("")
+    end
+    return M.voice()
+  end
+  if d.voice then
+    return warn("Finish or cancel voice input before running a command")
+  end
   if cmd == "/btw" then
     return btw(d, arg, keep_line)
   end
@@ -1321,6 +1343,9 @@ compose = function(ref, profile, text, cwd, options)
     end
     bind(d.buf, "mode", "P", M.mode)
     bind(d.buf, "commands", "?", M.commands)
+    if voice.enabled() then
+      bind(d.buf, "voice", "<F8>", M.voice, { "n", "i" })
+    end
     bind(d.buf, "diff", "D", M.diff)
     bind(d.buf, "terminal", "T", M.terminal)
     bind(d.buf, "queue", "Q", M.queue)
@@ -1470,6 +1495,21 @@ local function reply_draft(ref)
   if d and not d.busy and not d.picker and (not ref or d.key == status.key(ref)) then
     return d
   end
+end
+
+function M.voice(cancel)
+  if cancel then
+    return voice.cancel()
+  end
+  if not voice.enabled() then
+    return warn("Voice input needs the macOS 26+ plugin or a configured voice.command")
+  end
+  local ref = selected()
+  local d = reply_draft(ref)
+  if not d or not vim.bo[d.buf].modifiable then
+    return warn("Open an editable draft first")
+  end
+  voice.toggle(d, ref ~= nil)
 end
 
 function M.commands()
@@ -1649,6 +1689,7 @@ function M.profile()
   end)
 end
 function M.close()
+  voice.cancel()
   if group then
     api.nvim_del_augroup_by_id(group)
     group = nil
@@ -1662,6 +1703,7 @@ function M.setup(config)
   M.close()
   opts = config
   group = api.nvim_create_augroup("MimoriUI", { clear = true })
+  voice.setup(opts.voice, group, header)
   panel = opts.panel and require("mimori.panel").new(opts.panel, group)
   scrollback = panel and input_view.new(opts.panel, group)
   api.nvim_create_autocmd({ "WinResized", "VimResized" }, {

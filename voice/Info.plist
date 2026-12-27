@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.github.ttak0422.mimori.voice</string>
+  <key>CFBundleName</key>
+  <string>Mimori Voice</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Mimori uses your microphone to dictate text into the current draft on this Mac.</string>
+</dict>
+</plist>
