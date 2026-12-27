@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ttak0422/mimori/v2/internal/resource"
 )
 
 type Task struct {
@@ -31,18 +34,21 @@ type Activity struct {
 }
 
 type Work struct {
-	ID       string     `json:"id"`
-	Project  string     `json:"project"`
-	Title    string     `json:"title"`
-	Status   string     `json:"status"`
-	Updated  string     `json:"updated"`
-	Tasks    []Task     `json:"tasks"`
-	Sessions []Session  `json:"sessions"`
-	Recent   []Activity `json:"recent"`
+	ID         string               `json:"id"`
+	Project    string               `json:"project"`
+	Title      string               `json:"title"`
+	Status     string               `json:"status"`
+	Updated    string               `json:"updated"`
+	Tasks      []Task               `json:"tasks"`
+	Sessions   []Session            `json:"sessions"`
+	References []resource.Reference `json:"references"`
+	Recent     []Activity           `json:"recent"`
 }
 
 type Change struct {
 	Action, ID, Project, Text, Task, Provider, Session string
+	// Leave the byte representation of pre-reference retry requests unchanged.
+	Reference *resource.Reference `json:",omitempty"`
 }
 
 func valid(s string) bool {
@@ -66,6 +72,11 @@ func (c Change) validate() error {
 		if !valid(c.Provider) || !valid(c.Session) || !valid(c.Provider+" "+c.Session) {
 			return errors.New("provider and session required (max 1024 bytes combined)")
 		}
+	case "attach", "detach":
+		if c.Reference == nil {
+			return errors.New("reference required")
+		}
+		return c.Reference.Validate()
 	case "done":
 		if !valid(c.Task) {
 			return errors.New("task id required")
@@ -86,7 +97,10 @@ func (w *Work) apply(c Change) (Activity, error) {
 	case "start":
 		var id [16]byte
 		rand.Read(id[:])
-		*w = Work{ID: hex.EncodeToString(id[:]), Project: c.Project, Title: text, Status: "active", Tasks: []Task{}, Sessions: []Session{}}
+		*w = Work{
+			ID: hex.EncodeToString(id[:]), Project: c.Project, Title: text, Status: "active",
+			Tasks: []Task{}, Sessions: []Session{}, References: []resource.Reference{},
+		}
 	case "report":
 	case "block":
 		w.Status = "blocked"
@@ -124,6 +138,24 @@ func (w *Work) apply(c Change) (Activity, error) {
 		}
 		w.Sessions = append(w.Sessions, s)
 		text = c.Provider + " " + c.Session
+	case "attach", "detach":
+		ref := *c.Reference
+		i := slices.IndexFunc(w.References, ref.Same)
+		if c.Action == "attach" {
+			if i >= 0 {
+				return Activity{}, errors.New("already attached")
+			}
+			w.References = append(w.References, ref)
+		} else {
+			if i < 0 {
+				return Activity{}, errors.New("reference not attached")
+			}
+			w.References = slices.Delete(w.References, i, i+1)
+		}
+		text = ref.Source + " " + ref.Target
+		if ref.Vault != "" {
+			text += " in " + ref.Vault
+		}
 	}
 	w.Updated = time.Now().UTC().Format(time.RFC3339Nano)
 	return Activity{Kind: c.Action, Text: text, At: w.Updated}, nil

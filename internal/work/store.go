@@ -11,13 +11,14 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/ttak0422/mimori/v2/internal/resource"
 	"github.com/ttak0422/mimori/v2/internal/state"
 	_ "modernc.org/sqlite"
 )
 
 var ErrNotFound = errors.New("work not found")
 
-// Keep the original work.db schema and retry keys. The work log is independent
+// Keep the original work.db tables and retry keys. The work log is independent
 // of provider directories, thread history, and the lifetime of any daemon.
 const schema = `
 CREATE TABLE IF NOT EXISTS works(
@@ -29,6 +30,18 @@ CREATE TABLE IF NOT EXISTS activity(
     at TEXT NOT NULL, token TEXT UNIQUE, request TEXT
 );
 CREATE INDEX IF NOT EXISTS work_history ON activity(work_id,seq);`
+
+// Older CLIs serialize the whole snapshot on every report and omit unknown
+// fields. Install this only when attaching a reference. Detaching the last
+// one writes an explicit empty array, distinct from a legacy update.
+const preserveReferences = `
+CREATE TRIGGER IF NOT EXISTS keep_work_references AFTER UPDATE OF snapshot ON works
+WHEN json_type(NEW.snapshot, '$.references') IS NULL
+ AND json_array_length(OLD.snapshot, '$.references') > 0
+BEGIN
+    UPDATE works SET snapshot = json_set(NEW.snapshot, '$.references',
+        json_extract(OLD.snapshot, '$.references')) WHERE id = NEW.id;
+END;`
 
 // Only start may initialize storage. Read-only calls never create a directory,
 // file or schema, even when the editor is the first client.
@@ -94,6 +107,14 @@ func snapshot(row interface{ Scan(...any) error }) (Work, error) {
 		len(w.Recent) == 0 || w.Recent[0].Sequence != seq ||
 		(w.Status != "active" && w.Status != "blocked" && w.Status != "completed") {
 		return Work{}, errors.New("inconsistent work snapshot")
+	}
+	if w.References == nil {
+		w.References = []resource.Reference{}
+	}
+	for _, ref := range w.References {
+		if err := ref.Validate(); err != nil {
+			return Work{}, fmt.Errorf("invalid stored reference: %w", err)
+		}
 	}
 	return w, nil
 }
@@ -167,6 +188,11 @@ func Apply(ctx context.Context, dir string, c Change, token string) (Work, error
 	a, err := w.apply(c)
 	if err != nil {
 		return Work{}, err
+	}
+	if c.Action == "attach" {
+		if _, err := tx.ExecContext(ctx, preserveReferences); err != nil {
+			return Work{}, err
+		}
 	}
 	result, err := tx.ExecContext(ctx, "INSERT INTO activity(work_id,kind,text,at,token,request) VALUES(?,?,?,?,?,?)",
 		w.ID, a.Kind, a.Text, a.At, key, request)
