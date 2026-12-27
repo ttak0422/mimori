@@ -49,3 +49,23 @@ func TestReferenceCLI(t *testing.T) {
 		t.Fatal(err, buf.String())
 	}
 }
+
+func TestPublicationRequiresConfirmationAndOneRequest(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	for _, tc := range []struct {
+		args []string
+		body string
+	}{
+		{[]string{"publish"}, "{}"},
+		{[]string{"publish", "--confirm=false"}, "{}"},
+		{[]string{"publish", "--confirm"}, `{"plan":{"actor":"user"},"extra":true}`},
+		{[]string{"publish", "--confirm"}, `{"plan":{"actor":"user"}}{}`},
+		{[]string{"publish", "--confirm"}, strings.Repeat("x", 513<<10)},
+	} {
+		var out bytes.Buffer
+		err := githubCommand(tc.args, strings.NewReader(tc.body), &out)
+		if err == nil || strings.Contains(err.Error(), "executable") || out.Len() != 0 {
+			t.Fatalf("unexpected publication attempt: %v %v", tc.args, err)
+		}
+	}
+}

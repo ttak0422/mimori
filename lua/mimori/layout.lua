@@ -5,7 +5,7 @@ local api = vim.api
 local function main_view(win)
   local buf = api.nvim_win_get_buf(win)
   local ft = vim.bo[buf].filetype
-  return ft == "mimori" or ft == "mimori-list" or ft == "mimori-work" or vim.b[buf].mimori_new
+  return ft == "mimori" or ft == "mimori-list" or ft == "mimori-work" or ft == "mimori-context" or vim.b[buf].mimori_new
 end
 
 local function session_view(win)

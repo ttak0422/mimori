@@ -51,6 +51,7 @@
             passthru.hasToggle = true;
             passthru.hasPanel = true;
             passthru.hasVoice = true;
+            passthru.hasContext = true;
           } ''
             mkdir -p "$out"
             cp -R ${./lua} "$out/lua"
@@ -84,6 +85,7 @@
             nvim -u NONE -i NONE -n --headless -l ${./tests/reply_history.lua} ${packages.neovim}
             nvim -u NONE -i NONE -n --headless -l ${./tests/changes.lua} ${packages.neovim}
             nvim -u NONE -i NONE -n --headless -l ${./tests/workflow.lua} ${packages.neovim}
+            nvim -u NONE -i NONE -n --headless -l ${./tests/context.lua} ${packages.neovim} ${packages.default}/bin/mimori
             nvim -u NONE -i NONE -n --headless -l ${./tests/completion.lua} ${packages.neovim}
             nvim -u NONE -i NONE -n --headless -l ${./tests/voice.lua} ${packages.neovim}
             python3 ${./tests/e2e}/run.py ${packages.default}/bin/mimori-goda ${goda} ${packages.neovim} \

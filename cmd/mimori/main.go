@@ -18,7 +18,7 @@ import (
 	"github.com/ttak0422/mimori/v2/internal/work"
 )
 
-const usage = "usage: mimori work {start|list|add|done|report|block|resume|complete|link|attach|detach|history} [flags]\n       mimori context <source> [flags]"
+const usage = "usage: mimori work {start|list|add|done|report|block|resume|complete|link|attach|detach|history} [flags]\n       mimori context <source> [flags]\n       " + githubUsage
 
 func main() {
 	syscall.Umask(0077)
@@ -60,6 +60,9 @@ func stateDir(dir string) (string, error) {
 }
 
 func run(args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == "github" {
+		return githubCommand(args[1:], os.Stdin, out)
+	}
 	if len(args) > 0 && args[0] == "context" {
 		return readContext(args[1:], out)
 	}

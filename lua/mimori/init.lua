@@ -9,6 +9,8 @@ local ui = require("mimori.ui")
 M.open, M.new, M.reply, M.profile, M.stop, M.refresh = ui.open, ui.new, ui.reply, ui.profile, ui.stop, status.refresh
 M.toggle = ui.toggle
 M.list_work = ui.list_work
+M.context = ui.context
+M.lookup = require("mimori.context").lookup
 M.model = ui.model
 M.rename = ui.rename
 M.steer = ui.steer
@@ -48,6 +50,10 @@ function M.setup(config)
     end
   end
   assert(type(opts.interval) == "number" and opts.interval >= 100, "mimori interval must be at least 100 ms")
+  local ctx = opts.context or {}
+  assert(type(ctx) == "table", "expected Mimori context options")
+  assert(ctx.watch_interval == nil or type(ctx.watch_interval) == "number", "expected watch_interval in milliseconds")
+  assert(not ctx.track_vault or (type(ctx.track_vault) == "string" and ctx.track_vault ~= ""), "invalid Track vault")
   -- A live UI may contain outstanding decisions and unsent drafts. Never
   -- bind their handles to another profile root on a configuration reload.
   if configured then
@@ -84,6 +90,39 @@ function M.setup(config)
     ui.open(nil, true)
   end)
   command("Work", ui.work, { nargs = "?" })
+  command("Context", function(_, c)
+    local source, target = c.fargs[1], table.concat(c.fargs, " ", 2)
+    if not source then
+      return M.context()
+    end
+    if target ~= "" then
+      return M.context({ source = source, target = target })
+    end
+    if source == "track" then
+      return M.context({ source = source, prompt = true })
+    end
+    M.context({ source = source, list = true })
+  end, {
+    nargs = "*",
+    complete = function(_, line, pos)
+      if line:sub(1, pos):match("MimoriContext%s+%S+%s") then
+        return {}
+      end
+      return { "github-pr", "github-issue", "worktree", "linear", "jira", "bitbucket", "track", "confluence" }
+    end,
+  })
+  command("PR", function(target)
+    M.context({ source = "github-pr", target = target ~= "" and target or nil })
+  end, { nargs = "?" })
+  command("Issue", function(target)
+    M.context({ source = "github-issue", target = target ~= "" and target or nil })
+  end, { nargs = "?" })
+  command("Track", function(query)
+    if query == "" then
+      return M.context({ source = "track", prompt = true })
+    end
+    M.context({ source = "track", query = query })
+  end, { nargs = "*" })
   command("New", M.new, { nargs = "*", range = true })
   command("Send", function(text, c)
     if c.range > 0 then
