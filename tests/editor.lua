@@ -110,6 +110,24 @@ for width = 1, 22 do
     assert(vim.fn.strdisplaywidth(row.text) <= width)
   end
 end
+do
+  assert(status.truncate("仕事と編集", 5) == "仕事…")
+  assert(status.truncate("仕事と編集", 6) == "仕事…")
+  assert(status.truncate("仕事", 4) == "仕事")
+  assert(status.truncate("仕事", 0) == "")
+  assert(status.truncate("仕事", 1) == "…")
+  local accented = "e" .. vim.fn.nr2char(0x301)
+  assert(status.truncate(accented .. "dit", 2) == accented .. "…")
+  local gear = "⚙" .. vim.fn.nr2char(0xfe0f)
+  assert(status.truncate("a" .. gear .. "abc", 3) == "a…")
+  local tabbed = "a\tlong"
+  assert(status.truncate(tabbed, vim.fn.strdisplaywidth("a\t") + 1) == "a\t…")
+  local old = vim.o.ambiwidth
+  vim.o.ambiwidth = "double"
+  assert(status.truncate("仕事", 1) == "")
+  assert(status.truncate("仕事", 2) == "…")
+  vim.o.ambiwidth = old
+end
 off()
 local count = updates
 rows["claude-code"].Status, rows["claude-code"].Run, rows["claude-code"].Approvals = "completed", "", 0

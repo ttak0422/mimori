@@ -324,15 +324,15 @@ func TestCodexPlanMode(t *testing.T) {
 		}
 		s := m.threads[out.ID]
 		if s.Status != turn.Completed {
-			t.Fatal(s.Status, s.text)
+			t.Fatal(s.Status, s.text.String())
 		}
 		return s
 	}
 	on, off := true, false
 	parent := send(Request{Op: "send", Prompt: "reroute"})
 	send(Request{Op: "send-mode", ID: parent.ID, Plan: &on, Prompt: "plan"})
-	if !parent.Plan || strings.Contains(parent.text, "discarded") || strings.Count(parent.text, "Canonical proposal") != 1 {
-		t.Fatal(parent.text)
+	if !parent.Plan || strings.Contains(parent.text.String(), "discarded") || strings.Count(parent.text.String(), "Canonical proposal") != 1 {
+		t.Fatal(parent.text.String())
 	}
 	model, effort := "explicit", "low"
 	child := send(Request{Op: "btw-mode", ID: parent.ID, Plan: &on, Model: &model, Effort: &effort, Prompt: "plan"})

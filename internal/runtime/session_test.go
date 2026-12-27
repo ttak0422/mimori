@@ -86,7 +86,7 @@ func TestNamedThreadsAndLiveRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	if main, fork := saved.threads[parent.ID], saved.threads[child.ID]; main.Title != renamed || fork.Title != side ||
-		main.text != "" || fork.text != "" || main.Native != parent.Native || fork.ParentID != main.ID {
+		main.text.String() != "" || fork.text.String() != "" || main.Native != parent.Native || fork.ParentID != main.ID {
 		t.Fatal("names must persist independently of history", main.Summary, fork.Summary)
 	}
 }

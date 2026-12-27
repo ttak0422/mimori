@@ -62,8 +62,8 @@ func TestQueueFollowsApprovalInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := saved.threads[id]
-	if s.Model != initial || s.Effort != medium || s.Plan || !strings.Contains(s.text, q.Prompt) || strings.Contains(s.text, "effort=high") {
-		t.Fatal("queued turn used another turn's options", s.Summary, s.text)
+	if s.Model != initial || s.Effort != medium || s.Plan || !strings.Contains(s.text.String(), q.Prompt) || strings.Contains(s.text.String(), "effort=high") {
+		t.Fatal("queued turn used another turn's options", s.Summary, s.text.String())
 	}
 }
 
@@ -196,7 +196,7 @@ func TestQueueDoesNotDispatchOnUnsafeCompletion(t *testing.T) {
 			}
 			r.finish(status, "original", nil)
 			r.turns.Wait()
-			if len(r.s.queue) != 1 || r.s.Run != "" || strings.Contains(r.s.text, q.Prompt) {
+			if len(r.s.queue) != 1 || r.s.Run != "" || strings.Contains(r.s.text.String(), q.Prompt) {
 				t.Fatal(r.s)
 			}
 			if scenario == "save" || scenario == "directory" {
