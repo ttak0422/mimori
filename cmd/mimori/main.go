@@ -14,10 +14,11 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/ttak0422/mimori/v2/internal/resource"
 	"github.com/ttak0422/mimori/v2/internal/work"
 )
 
-const usage = "usage: mimori work {start|list|add|done|report|block|resume|complete|link|history} [flags]"
+const usage = "usage: mimori work {start|list|add|done|report|block|resume|complete|link|attach|detach|history} [flags]\n       mimori context <source> [flags]"
 
 func main() {
 	syscall.Umask(0077)
@@ -59,6 +60,9 @@ func stateDir(dir string) (string, error) {
 }
 
 func run(args []string, out io.Writer) error {
+	if len(args) > 0 && args[0] == "context" {
+		return readContext(args[1:], out)
+	}
 	help := func(arg string) bool { return arg == "--help" || arg == "-h" }
 	if (len(args) == 1 && help(args[0])) || (len(args) == 2 && args[0] == "work" && help(args[1])) {
 		_, err := fmt.Fprintln(out, usage)
@@ -101,6 +105,14 @@ func run(args []string, out io.Writer) error {
 	case "link":
 		bind(&c.Provider, "provider", "provider")
 		bind(&c.Session, "session", "session ID")
+	case "attach", "detach":
+		c.Reference = &resource.Reference{}
+		bind(&c.Reference.Source, "source", "context source")
+		bind(&c.Reference.Target, "target", "canonical URL, Track note ID or worktree root")
+		bind(&c.Reference.Vault, "vault", "absolute vault directory for a Track reference")
+		if c.Action == "attach" {
+			bind(&c.Reference.Title, "title", "optional display title")
+		}
 	case "list", "history", "resume", "complete":
 	default:
 		return errors.New(usage)
