@@ -1,0 +1,12 @@
+# Known deslop-please findings. Remove entries as they are resolved.
+field-leak github.com/ttak0422/mimori/v2/internal/integration/limitedBuffer::buf
+wide-directory internal/runtime/
+time-in-test github.com/ttak0422/mimori/v2/internal/runtime/TestCodexFixture
+time-in-test github.com/ttak0422/mimori/v2/internal/runtime/TestCodexModels
+time-in-test github.com/ttak0422/mimori/v2/internal/runtime/TestCodexUserInput
+time-in-test github.com/ttak0422/mimori/v2/internal/runtime/TestFailedDraftIsPrivate
+time-in-test github.com/ttak0422/mimori/v2/internal/runtime/TestManagedThread
+time-in-test github.com/ttak0422/mimori/v2/internal/runtime/TestSharedCodexServer
+time-in-test github.com/ttak0422/mimori/v2/internal/runtime/claudeRequest
+time-in-test github.com/ttak0422/mimori/v2/internal/runtime/steerFixture
+time-in-test github.com/ttak0422/mimori/v2/internal/runtime/waitForChild

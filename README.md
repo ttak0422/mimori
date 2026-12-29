@@ -476,3 +476,9 @@ and send guards without accessing a microphone.
 Run `go test -race ./...` for the CLI, storage and daemon.
 The [Codex and Claude Code tests](providers/README.md#verification) use
 local fixtures and require no paid model requests.
+
+Run `./scripts/deslop` for an optional check of Go, the Claude JavaScript
+provider, Python tests and the Swift voice helper. Nix supplies a pinned
+[deslop-please](https://github.com/deterministic-machines/deslop-please).
+Run `./scripts/deslop --all` to include known findings from `.deslop-please.allow`
+(Go) and `.deslop-scripts.allow` (Python and Swift). Remove entries as you fix them.
