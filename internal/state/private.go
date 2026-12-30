@@ -2,12 +2,19 @@
 package state
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
 )
+
+// SocketDir keeps Darwin's 104-byte sockaddr limit independent of state
+// path length. Callers pass a canonical path so editor aliases agree.
+func SocketDir(canonical string) string {
+	return fmt.Sprintf("/tmp/mimori-%d-%x", os.Getuid(), sha256.Sum256([]byte(canonical)))
+}
 
 // PrivateDir checks the owner and permissions of an absolute directory.
 // When create is false a missing directory is returned as os.ErrNotExist.

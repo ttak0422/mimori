@@ -74,6 +74,17 @@ local function check()
         display = table.concat(rows, "\n"),
       }
     end
+    function code_colors()
+      -- Check the actual cells in the attached UI as well as virt_lines.
+      vim.cmd("redraw!")
+      local left = api.nvim_win_get_position(win)[2] + 1
+      for i = 1, api.nvim_win_get_height(win) do
+        if fn.screenstring(i, left) == "l" and fn.screenstring(i, left + 14) == "4" then
+          return fn.screenattr(i, left) ~= fn.screenattr(i, left + 14)
+        end
+      end
+      return false
+    end
   ]],
     fn.fnamemodify(arg[1] or ".", ":p")
   )
@@ -100,6 +111,12 @@ local function check()
 
   local first = expect("idraft<Left><Left>", "first answer")
   assert(first:find("small · high", 1, true), first)
+  run("stream(...)", "\n\n~~~lua\nlocal count = 42\n~~~")
+  expect(nil, "local count = 42")
+  assert(run("return code_colors()"), "missing Lua highlights in reply history")
+  run("stream(...)", "\n\n**追記**")
+  expect(nil, "**追記**")
+  assert(run("return code_colors()"), "streaming lost Lua highlights")
   run("stream(...)", ("\nearlier line"):rep(48) .. "\n" .. ("日本語"):rep(10) .. "末尾")
   expect(nil, "末尾")
   run("vim.api.nvim_win_set_width(0, 24)")

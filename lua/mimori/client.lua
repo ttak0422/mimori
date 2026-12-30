@@ -44,7 +44,9 @@ function M.result(ticket, response)
   if job.key then
     s.reads[job.key] = nil
   end
-  if job.request.Title and response.Error == "unknown operation" then
+  if job.request.Op == "send-reviews" and response.Error == "unknown operation" then
+    response.Error = "This daemon cannot apply review settings. Retry with an updated daemon. No message sent."
+  elseif job.request.Title and response.Error == "unknown operation" then
     response.Error = "This daemon does not support session names. Retry with an updated daemon. No message sent."
   end
   for _, done in ipairs(job.callbacks) do
@@ -77,7 +79,9 @@ function M.request(profile, req, done, join)
   req.Provider, req.Dir = profile.provider, profile.dir
   -- Older hosts and daemons silently ignore unknown JSON fields. Require a
   -- distinct operation to avoid silently dropping a title or model selection.
-  if req.Title and (req.Op == "send" or req.Op == "btw") then
+  if req.Op == "send" and req.Reviews ~= nil then
+    req.Op = "send-reviews"
+  elseif req.Title and (req.Op == "send" or req.Op == "btw") then
     req.Op = req.Op .. "-named"
   elseif req.Op == "btw" and (req.Plan or req.PreviousPlan) then
     req.Op = "btw-mode"

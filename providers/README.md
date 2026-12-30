@@ -13,6 +13,74 @@ Mimori never replays a partially delivered message or decision. Explicit
 follow-ups wait in the daemon's [queue](../internal/runtime/queue.go).
 Only a successfully completed turn advances it automatically.
 
+## Independent reviews
+
+Codex and Claude Code receive the same short Markdown guidance independently
+of the review setting. It stays separate from the editable user message.
+
+New main sessions receive a [filtered tool set](../internal/runtime/structured.go).
+The four [review operations](../internal/runtime/review_tools.go) also
+support existing callers.
+`mimori_review_start` accepts a request ID and self-contained task.
+`mimori_review_status`, `mimori_review_result` and `mimori_review_cancel`
+take the returned task ID. The runtime binds calls to the active connection,
+native session, logical thread and turn. A read-only child gets four
+[inspection and question tools](../internal/runtime/review_inspect.go),
+plus a patch reader when assigned specific commits.
+It has no editor send, steering, fork, approval or delegation capability.
+See the [editor workflow](../README.md#asking-another-agent-for-a-review).
+
+`mimori_delegate` accepts a self-contained task, a request ID and a JSON
+options object encoded as a string. The [delegation contract](../internal/runtime/delegation.go)
+checks role, target, instance, model, effort, Plan mode, isolation and any
+previous task. A follow-up creates a new receipt. A reviewer cannot become
+an implementation worker. A new task can target the other supported driver
+while its receipt stays in the parent's owning profile.
+
+`mimori_task_wait` releases the caller after at most 45 seconds.
+`mimori_task_questions` and `mimori_task_answer` handle public questions.
+Approvals and secret inputs always require the user. `mimori_send_to_user`
+records progress independently of the final report. The
+[operation registry](../internal/application/application.go) supplies
+`mimori_tool_search` and `mimori_call` to eligible local parents.
+Permissions are checked at discovery, invocation and confirmation.
+Use `mimori_capabilities` to see target-specific limits.
+
+Codex registers dynamic tools on `thread/start`. The application policy
+travels in `turn/start.additionalContext`. Reviewers require an ephemeral
+thread with confirmed `isolatedDynamicTools`, a read-only sandbox and
+approval policy `never`. If the CLI cannot confirm these settings, Mimori
+ends the attempt before sending the task. The continuation passes the
+report as untrusted context. Native tool definitions can persist across
+turns, so the runtime checks authorization on every call.
+
+Codex binds the structured submission tool when creating a native session.
+An older session without that registration must be replaced before it can
+accept a goal or output schema. A goal or schema travels as user data
+separate from the policy. The requesting run owns the contract, even if a
+later turn submits the value. See [output handling](../internal/runtime/structured.go).
+
+Claude Code loads the corresponding tools through an in-process SDK MCP
+server. The parent receives the application policy as a system prompt
+append. The reviewer has an empty built-in tool list and session persistence
+disabled. A continuation reopens the parent's native session without the
+review server and denies that MCP namespace. The report travels in a
+separate user content block. Older `claude` and `bedrock` adapters don't
+receive the tools.
+
+The first writing daemon hosts the [coordinator](../internal/orchestration)
+for its private state root. Other providers use a versioned Unix socket.
+SQLite stores a receipt, event, snapshot and launch command together.
+Completion schedules result delivery. An atomic claim selects direct
+collection or automatic continuation. If a provider disappears, the
+runtime can show the receipt without resending any message. The user's
+history preference controls the ordinary transcript independently.
+
+The [workflow worker](../internal/flow/service.go) has its own state-root
+lease and lifetime. It can run while the editor and provider processes
+are closed. The [recovery guide](../docs/orchestration.md#retention-and-recovery)
+explains the separate stores and actions for uncertain delivery.
+
 ## Codex
 
 The daemon starts [`codex app-server`](../internal/codex/stdio.go) over stdio
@@ -67,8 +135,10 @@ Each [thread](../internal/runtime/claude.go) keeps its own bridge and CLI.
 The bridge opens one SDK query with streaming input and passes `resume` when
 reopening a saved session. A `/btw` branch starts its own query with the
 parent's ID in `resume` and `forkSession` enabled. Subsequent resumes use the
-new session ID. After a successful result, the next turn goes to
-the same query. Run IDs keep late events and answers out of subsequent turns.
+new session ID. After a successful result, the next compatible turn reuses
+the query. A changed model, effort, mode, continuation policy or output
+contract requires a new query. Run IDs keep late events and answers out of
+subsequent turns.
 An interruption or failure releases the bridge.
 
 Steering writes a second user message to the same
@@ -108,8 +178,9 @@ to another connection.
 ## Verification
 
 Run `sh scripts/provider-probes/run.sh` from the repository root for
-[both suites](../scripts/provider-probes/README.md) with a temporary npm
-install, or run either command below. The tests use local endpoints
+[the provider suites](../scripts/provider-probes/README.md), including cross-provider
+reviews in normal and Plan modes, with a temporary npm install. For a
+single provider run either command below. The tests use local endpoints
 and temporary homes. They do not verify live accounts, billing or organization
 policies.
 

@@ -8,12 +8,15 @@ local layout = require("mimori.layout")
 local models = require("mimori.models")
 local profiles = require("mimori.profiles")
 local queue = require("mimori.queue")
+local agents = require("mimori.agents")
+local reader = require("mimori.reader")
 local input_view = require("mimori.scrollback")
 local status = require("mimori.status")
 local voice = require("mimori.voice")
 local M = {}
-local opts, list, all, release, group, work
+local opts, list, all, release, group, work, board
 local chats, drafts = {}, {}
+local mounts = {}
 local header, panel, scrollback
 local function current_draft(buf)
   buf = buf or api.nvim_get_current_buf()
@@ -78,6 +81,7 @@ local function style(win, buf)
     title = "Work"
   elseif wo.cursorline then
     title = (all and "Mimori · All" or "Mimori")
+      .. hint("board", "B", "board")
       .. hint("new", "n", "new")
       .. hint("open", "<CR>", "open")
       .. hint("model", "M", "model")
@@ -110,7 +114,14 @@ local function show(buf, input, render_view)
   return win
 end
 local function hide()
+  local mount = mounts[api.nvim_get_current_win()]
+  if mount and api.nvim_get_current_buf() == mount.buf then
+    return mount.unmount()
+  end
   local draft = current_draft()
+  if draft and draft.back and draft.back.board then
+    return M.board()
+  end
   if not panel then
     if draft and draft.back then
       return M.open(draft.back.ref, draft.back.all)
@@ -187,6 +198,8 @@ end
 function M.refresh()
   if context.refresh() then
     return
+  elseif board and board.buf == api.nvim_get_current_buf() then
+    board.refresh()
   elseif work and work.buf == api.nvim_get_current_buf() then
     M.work(work.project)
   else
@@ -214,9 +227,12 @@ local function draw_work(view, err)
     line("")
     line(w.status .. "  ·  " .. w.project .. "  ·  " .. w.title, colors[w.status])
     line("  ID  " .. w.id, "MimoriMuted")
-    for _, task in ipairs(w.tasks) do
-      line(("  [%s] %s  %s"):format(task.done and "x" or " ", task.id, task.title))
-    end
+    require("mimori.verification").lines(w, function(text, hl, target)
+      line(text, hl)
+      if not err then
+        view.targets[#lines] = target
+      end
+    end)
     for _, session in ipairs(w.sessions) do
       line("  " .. session.provider .. "  ·  " .. session.id, "MimoriMuted")
       if not err then
@@ -258,6 +274,8 @@ function M.work(project)
       local r = work.targets[api.nvim_win_get_cursor(0)[1]]
       if r and r.profile then
         M.open(r)
+      elseif r and r.task then
+        M.context({ kind = "work", project = r.work.project, focus = { id = r.work.id, task = r.task.id } })
       elseif r then
         M.context({ source = r.source, target = r.target, vault = r.vault })
       end
@@ -333,14 +351,18 @@ local function draw_chat(c)
   local profile = profiles.by_id[c.ref.profile]
   local model = row and model_label(row.model, row.actual_model, row.effort, panel)
   local bar = not panel
-    and (row and row.parent and "BTW · " or "")
+    and (row and row.reviewer and "Review · " or row and row.delegated and row.role .. " · " or row and row.parent and "BTW · " or "")
       .. (row and row.plan and "Plan · " or "")
       .. (model or "Mimori")
-      .. hint("reply", "i", row and row.can_steer and "queue/steer" or row and row.run ~= "" and "queue" or "reply")
+      .. (row and row.reviewer and hint("review", "R", "parent") or hint(
+        "reply",
+        "i",
+        row and row.can_steer and "queue/steer" or row and row.run ~= "" and "queue" or "reply"
+      ))
       .. hint("diff", "D", "diff")
       .. hint("terminal", "T", "terminal")
-      .. (row and row.plan and hint("implement", "I", "implement") or "")
-      .. (profile.legacy and "" or hint("model", "M", "model"))
+      .. (row and row.plan and not row.reviewer and hint("implement", "I", "implement") or "")
+      .. ((profile.legacy or row and row.reviewer) and "" or hint("model", "M", "model"))
       .. hint("stop", "x", "stop")
       .. hint("read", "m", "read")
       .. hint("list", "<BS>", "threads")
@@ -368,8 +390,42 @@ local function draw_chat(c)
   if row then
     if row.parent then
       local parent = status.find(row.parent)
-      table.insert(lines, "BTW · " .. (parent and parent.title or row.parent.id))
+      local relation = row.reviewer and "Read-only review · " or row.delegated and row.role .. " · " or "BTW · "
+      table.insert(lines, relation .. (parent and parent.title or row.parent.id))
       marks[#lines] = "MimoriMuted"
+    end
+    if d.Figures and #d.Figures > 0 then
+      local extra = #d.Figures > 1 and ("  +%d"):format(#d.Figures - 1) or ""
+      table.insert(lines, "Figure  " .. clean(d.Figures[1].Title) .. extra .. hint("figures", "gF", "open"))
+      marks[#lines] = "MimoriMuted"
+    end
+    local counts = status.counts(row)
+    if counts ~= "" then
+      table.insert(lines, "Agents  " .. counts .. hint("agents", "gC", "choose"))
+      marks[#lines] = "MimoriMuted"
+    end
+    if row.review_child or row.reviewer or row.delegated then
+      local reason = ({
+        waiting = "Question for you",
+        needs_input = "Request lost on restart. Send a new request to the parent.",
+        unknown = "Outcome unknown. Check before retrying.",
+      })[row.review_state]
+      local delivery = ({
+        ready = "awaiting parent",
+        resuming = "returning to parent",
+        delivered = "returned to parent",
+        collected = "collected by parent",
+        held = "no automatic continuation",
+        unconfirmed = "return unconfirmed",
+      })[row.review_delivery]
+      table.insert(
+        lines,
+        (row.delegated and not row.reviewer and "Task · " or "Review · ")
+          .. (reason or row.review_state or "unavailable")
+          .. (delivery and " · " .. delivery or "")
+          .. hint("review", "R", row.reviewer and "parent" or "open review")
+      )
+      marks[#lines] = row.review_state == "waiting" and "MimoriWaiting" or "MimoriMuted"
     end
     if row.archived then
       table.insert(lines, "Archived")
@@ -391,11 +447,13 @@ local function draw_chat(c)
     add_text(lines, d.Text)
     for i = first, #lines do
       local line = lines[i]
-      if line == "You" or line == "You · Steer" or line == profile.provider then
+      if line == "You" or line == "You · Steer" or line == "Review request" or line == profile.provider then
         marks[i] = "MimoriRole"
       end
     end
-  elseif row and row.parent and row.run == "" and not row.resumable then
+  elseif row and row.reviewer and row.run == "" then
+    table.insert(lines, "No review transcript saved.")
+  elseif row and row.parent and not row.delegated and row.run == "" and not row.resumable then
     table.insert(lines, "No BTW session to resume. Reply to retry from the parent.")
   elseif row and row.run == "" then
     table.insert(lines, "No transcript saved. Reply to resume the harness session.")
@@ -437,14 +495,17 @@ local function draw_chat(c)
     local prompt = pending[1]
     local question = prompt.Questions and #prompt.Questions > 0
     table.insert(lines, "")
-    table.insert(lines, (question and "Question" or "Approval") .. "  ·  " .. #pending .. " pending")
+    table.insert(
+      lines,
+      (prompt.Secret and "Private input" or question and "Question" or "Approval") .. "  ·  " .. #pending .. " pending"
+    )
     marks[#lines] = "MimoriWaiting"
     add_text(lines, prompt.Text)
     for _, q in ipairs(prompt.Questions or {}) do
       add_text(lines, q.Text)
     end
     local accept = opts.keys.allow == false and ""
-      or (opts.keys.allow or "y") .. (question and " answer" or " allow once")
+      or (opts.keys.allow or "y") .. (prompt.Secret and " provide once" or question and " answer" or " allow once")
     local deny = opts.keys.deny == false and "" or (opts.keys.deny or "d") .. (question and " decline" or " deny")
     if not reply then
       table.insert(lines, accept .. "    " .. deny)
@@ -456,7 +517,10 @@ local function draw_chat(c)
   end
   if reply then
     local kind = reply.btw and "BTW" or row and row.run ~= "" and "Queue" or "Reply"
-    scrollback.show(reply.buf, lines, marks, kind .. (reply.plan and " · Plan" or ""))
+    -- A reply may have opened directly from the list. Keep the hidden
+    -- conversation current so the draft can borrow its Markdown syntax.
+    render(c.buf, lines, marks, false)
+    scrollback.show(reply.buf, lines, marks, kind .. (reply.plan and " · Plan" or ""), c.buf)
   else
     render(c.buf, lines, marks, true)
   end
@@ -486,6 +550,21 @@ function M.detail(ref, response)
         s.Plan,
         (s.Native or "") ~= "",
         s.CanSteer,
+        s.ReviewID,
+        s.ReviewChild,
+        s.ReviewState,
+        s.ReviewDelivery,
+        s.WaitingStart,
+        s.ActiveChildren,
+        s.PendingChildren,
+        s.UnknownChildren,
+        s.UnreadReports,
+        s.GoalState,
+        s.GoalRevision,
+        s.Background,
+        s.Driver,
+        s.NeedInput,
+        s.Group,
       }
       c.result = s.Result
       break
@@ -493,11 +572,13 @@ function M.detail(ref, response)
   end
   local data = {
     Text = response.Text,
+    Figures = response.Figures,
     Pending = response.Pending,
     Error = response.Error,
     Warning = response.Warning,
     Draft = response.Draft,
     Queue = response.Queue,
+    QueueVersions = response.QueueVersions,
   }
   if (response.Error or "") ~= "" then
     data.Text = c.data and c.data.Text
@@ -531,6 +612,17 @@ local function decide(c, accept)
     end
     status.request(c.ref, { Op = op, Run = run, Decision = p.ID, Answers = answers })
   end
+  if accept and p.Secret then
+    local ok, secret = pcall(fn.inputsecret, "Mimori · " .. clean(p.Text) .. " › ")
+    if not ok or secret == "" then
+      return
+    end
+    if c.run ~= run or not c.data.Pending or not c.data.Pending[1] or c.data.Pending[1].ID ~= p.ID then
+      return warn("Request has changed")
+    end
+    status.control(c.ref, "secret", { Run = run, Decision = p.ID, Upload = vim.base64.encode(secret) }, nil, true)
+    return
+  end
   if accept and p.Questions and #p.Questions > 0 then
     require("mimori.questions").answer(p, function(answers)
       send("answer", answers)
@@ -556,6 +648,9 @@ end
 
 local function selected()
   local buf = api.nvim_get_current_buf()
+  if board and buf == board.buf then
+    return board.selected()
+  end
   if list and buf == list.buf then
     return list.refs[api.nvim_win_get_cursor(0)[1]]
   end
@@ -574,12 +669,28 @@ local function action(op)
   end
   local req = { Op = op }
   if op == "stop" then
+    if t.run == "" and t.family_run ~= "" and (t.active_children > 0 or t.unread_reports > 0 or t.waiting_jobs > 0) then
+      if fn.confirm("Stop all active descendants of " .. t.title .. "?", "&Stop\n&Cancel", 2) == 1 then
+        status.control(ref, "stop-tree", { Run = t.family_run }, nil, true)
+      end
+      return
+    end
+    if t.run == "" and t.review_child and t.review_active then
+      ref = t.review_child
+      t = status.find(ref)
+      if not t or t.stale or not t.reviewer then
+        return warn("Refresh and check the review before stopping")
+      end
+    end
     if t.run == "" then
       warn("No active turn")
       return
     end
     req.Run = t.run
-    if fn.confirm("Stop " .. t.title .. "?", "&Stop\n&Cancel", 2) ~= 1 then
+    local scope = (t.active_children or 0) > 0 and " and its active descendants"
+      or t.review_child and t.review_active and " and its reviewer"
+      or ""
+    if fn.confirm("Stop " .. t.title .. scope .. "?", "&Stop\n&Cancel", 2) ~= 1 then
       return
     end
   elseif op == "read" then
@@ -597,14 +708,94 @@ end
 function M.stop()
   action("stop")
 end
+function M.review()
+  local ref = selected()
+  local t = ref and status.find(ref)
+  if t and not t.delegated and #agents.family(t) > 1 then
+    return agents.pick(t, M.open)
+  end
+  local other = t and ((t.reviewer or t.delegated) and t.parent or t.review_child)
+  if t and not other then
+    return warn(
+      t.reviews and "Ask for an independent review in this thread first."
+        or "Review tools are unavailable here. Start a new main thread with reviews enabled."
+    )
+  end
+  if not other or not status.find(other) then
+    return warn("Select a parent with a review or its reviewer")
+  end
+  M.open(other)
+end
+local function chosen()
+  local ref = selected()
+  return ref and status.find(ref)
+end
+function M.agents()
+  agents.pick(chosen(), M.open)
+end
+function M.organize()
+  agents.organize(chosen(), function()
+    M.open()
+  end)
+end
+function M.remote()
+  require("mimori.machines").start(chosen(), "remote", M.refresh)
+end
+function M.transfer()
+  require("mimori.machines").start(chosen(), "transfer", M.refresh)
+end
+function M.goal()
+  agents.goal(chosen())
+end
+function M.jobs()
+  agents.jobs(chosen())
+end
+function M.runs()
+  agents.runs(chosen())
+end
+function M.figures()
+  agents.figures(chosen())
+end
+function M.answer()
+  local t = chosen()
+  if not t then
+    return warn("Select a conversation first")
+  end
+  reader.answer(t.ref, t.result)
+end
 local function common(buf)
+  bind(buf, "agents", "gC", M.agents)
+  bind(buf, "organize", "gO", M.organize)
+  bind(buf, "goal", "gT", M.goal)
+  bind(buf, "remote", "gR", M.remote)
+  bind(buf, "transfer", "gX", M.transfer)
+  bind(buf, "jobs", "gJ", M.jobs)
+  bind(buf, "runs", "gL", M.runs)
+  bind(buf, "figures", "gF", M.figures)
+  bind(buf, "answer", "gA", M.answer)
   bind(buf, "context", "C", M.context)
+  bind(buf, "linked_work", "W", function()
+    local ref = selected()
+    local t = ref and status.find(ref)
+    if not t or t.stale then
+      return warn("Select a current conversation first")
+    end
+    M.context({ kind = "work", session = ref })
+  end)
   bind(buf, "close", "q", hide)
-  bind(buf, "refresh", "r", status.refresh)
+  bind(buf, "refresh", "r", M.refresh)
+  bind(buf, "board", "B", function()
+    if board and board.buf == buf then
+      M.open()
+    else
+      M.board()
+    end
+  end)
   bind(buf, "new", "n", function()
     M.new()
   end)
   bind(buf, "stop", "x", M.stop)
+  bind(buf, "review", "R", M.review)
   bind(buf, "model", "M", M.model)
   bind(buf, "mode", "P", M.mode)
   bind(buf, "queue", "Q", M.queue)
@@ -631,7 +822,10 @@ local function draw_list(snapshot)
   end
   local lines, marks, refs = {}, {}, {}
   for _, t in ipairs(snapshot.threads) do
-    if all or not t.archived then
+    if
+      status.visible(t, all)
+      and (all or not t.delegated or not t.parent or not status.find(t.parent) or status.find(t.parent).archived)
+    then
       local label, hl = status.label(t)
       table.insert(
         lines,
@@ -690,6 +884,14 @@ local function sync()
     end
   end
   status.watch(refs)
+  for win, handle in pairs(mounts) do
+    if not api.nvim_win_is_valid(win) or api.nvim_win_get_buf(win) ~= handle.buf then
+      mounts[win] = nil
+    end
+  end
+  if board then
+    board.sync()
+  end
   local showing = list and visible(list.buf)
   if showing and not release then
     release = status.subscribe(draw_list)
@@ -745,6 +947,10 @@ local function chat_for(ref)
     chats[k] = c
     common(c.buf)
     bind(c.buf, "steer", "<C-CR>", M.steer)
+    bind(c.buf, "markdown", "gM", function()
+      vim.cmd("normal! " .. vim.keycode("<Esc>"))
+      reader.selection(fn.line("'<"), fn.line("'>"))
+    end, "x")
     bind(c.buf, "reply", "i", function()
       M.reply()
     end)
@@ -803,6 +1009,125 @@ local function open_chat(ref, sent)
   status.request(c.ref, { Op = "list" })
 end
 
+local function board_component()
+  if not board or not valid(board.buf) then
+    if board then
+      board.close()
+    end
+    local buf = buffer("board", "mimori-board")
+    board = require("mimori.board").new(buf, {
+      open = M.open,
+      bind = bind,
+      render = render,
+      context = M.context,
+      hint = hint,
+      keys = opts.keys,
+      warn = warn,
+    })
+    common(buf)
+    bind(buf, "open", "<CR>", function()
+      if board.enter() then
+        return
+      end
+      local ref = selected()
+      if ref then
+        M.open(ref)
+      end
+    end)
+    bind(buf, "list", "<BS>", function()
+      M.open()
+    end)
+  end
+  return board
+end
+
+function M.board()
+  local from = chats[vim.b.mimori_thread]
+  local view = board_component()
+  view.focus = from and status.key(from.ref)
+  show(view.buf)
+  sync()
+  return view.buf
+end
+
+-- An embedding host owns the window. Mount only swaps its buffer, without
+-- entering it, opening a tab, or replacing the layout supplied to setup().
+function M.mount_board(win)
+  win = (not win or win == 0) and api.nvim_get_current_win() or win
+  assert(api.nvim_win_is_valid(win), "invalid dashboard window")
+  assert(not vim.wo[win].winfixbuf, "dashboard needs a window that allows buffer changes")
+  local view = board_component()
+  local previous = api.nvim_win_get_buf(win)
+  if previous == view.buf and mounts[win] then
+    return mounts[win]
+  end
+  assert(previous ~= view.buf, "window already displays the dashboard")
+  local pos = api.nvim_win_call(win, vim.fn.winsaveview)
+  local options = {}
+  for _, key in ipairs({
+    "winbar",
+    "wrap",
+    "cursorline",
+    "list",
+    "number",
+    "relativenumber",
+    "signcolumn",
+    "foldcolumn",
+    "foldenable",
+  }) do
+    options[key] = vim.wo[win][key]
+  end
+  local handle = { buf = view.buf, win = win }
+  local function current()
+    return mounts[win] == handle and api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == view.buf
+  end
+  function handle.refresh()
+    if current() then
+      view.refresh()
+    end
+  end
+  function handle.unmount()
+    local owned = current()
+    if mounts[win] == handle then
+      mounts[win] = nil
+    end
+    if owned then
+      if not valid(previous) then
+        previous = api.nvim_create_buf(true, false)
+      end
+      api.nvim_win_set_buf(win, previous)
+      if api.nvim_win_is_valid(win) and api.nvim_win_get_buf(win) == previous then
+        for k, val in pairs(options) do
+          vim.wo[win][k] = val
+        end
+        api.nvim_win_call(win, function()
+          vim.fn.winrestview(pos)
+        end)
+      end
+      view.sync()
+    end
+  end
+  mounts[win] = handle
+  -- Hosts often use bufhidden=wipe for their scratch buffer. Keep it
+  -- alive only during this swap so unmount can restore that exact view.
+  local hidden = vim.bo[previous].bufhidden
+  if hidden ~= "hide" then
+    vim.bo[previous].bufhidden = "hide"
+  end
+  local ok, err = pcall(api.nvim_win_set_buf, win, view.buf)
+  if api.nvim_buf_is_valid(previous) then
+    vim.bo[previous].bufhidden = hidden
+  end
+  if not ok then
+    mounts[win] = nil
+    error(err)
+  end
+  if current() then
+    view.sync()
+  end
+  return handle
+end
+
 function M.open(ref, include_archived)
   if ref then
     return open_chat(ref)
@@ -854,7 +1179,11 @@ header = function(d)
     return
   end
   local target = d.ref and status.find(d.ref)
-  local kind = d.btw and "BTW" or target and target.parent and "BTW reply" or d.ref and "Reply" or "New thread"
+  local kind = d.btw and "BTW"
+    or target and target.delegated and "Task reply"
+    or target and target.parent and "BTW reply"
+    or d.ref and "Reply"
+    or "New thread"
   local active = target and not d.btw and target.run ~= ""
   local actions = ""
   if active then
@@ -1155,6 +1484,9 @@ local function send(d, steer)
   d.busy, d.picker = true, nil
   vim.bo[d.buf].modifiable = false
   local req = { Op = d.btw and "btw" or "send", Cwd = d.cwd, Prompt = text, History = opts.history, Title = d.title }
+  if not d.ref then
+    req.Reviews = opts.reviews
+  end
   if t and t.run ~= "" and not d.btw then
     req.Op, req.Run = steer and "steer" or "queue", t.run
   end
@@ -1220,7 +1552,12 @@ function M.steer()
   if not c or c.buf ~= api.nvim_get_current_buf() or not queue.steerable(row, first) or c.run ~= row.run then
     return warn("Open a reply or select an eligible queued message with :MimoriQueue")
   end
-  status.request(ref, { Op = "steer-queued", Run = c.run, Decision = first.ID })
+  status.request(ref, {
+    Op = "steer-queued",
+    Run = c.run,
+    Decision = first.ID,
+    Expected = c.data.QueueVersions and c.data.QueueVersions[first.ID],
+  })
 end
 
 local compose
@@ -1284,6 +1621,9 @@ local function dispatch(d, cmd, arg, keep_line)
     return warn("Thread unavailable. Draft retained.")
   end
   vim.cmd("stopinsert")
+  if cmd == "/audit" then
+    return composer.audit(d, arg, keep_line, continue_input)
+  end
   if not keep_line then
     api.nvim_buf_set_lines(d.buf, line - 1, line, false, mode and arg ~= "" and { arg } or {})
     if mode and arg ~= "" then
@@ -1439,7 +1779,11 @@ compose = function(ref, profile, text, cwd, options)
   end
   local row = ref and status.find(ref)
   d.steer_run = row and row.run
-  if not panel and not ref and api.nvim_get_current_buf() ~= d.buf then
+  if not ref and board and api.nvim_get_current_buf() == board.buf then
+    d.back = { board = true }
+  elseif panel and not ref and api.nvim_get_current_buf() ~= d.buf then
+    d.back = nil
+  elseif not panel and not ref and api.nvim_get_current_buf() ~= d.buf then
     local chat = chats[vim.b.mimori_thread]
     d.back = chat and { ref = chat.ref }
     if list and list.buf == api.nvim_get_current_buf() then
@@ -1489,6 +1833,18 @@ function M.reply(text, target)
     warn("Open a thread first")
     return
   end
+  if t.transferred then
+    return warn(
+      t.transfer_pending and "Transfer awaiting confirmation. See :MimoriDashboard."
+        or "This conversation has moved. The original is read-only."
+    )
+  end
+  if t.delegated and t.review_active and t.run == "" then
+    return warn("Answer the pending child or wait for its result")
+  end
+  if t.reviewer then
+    return warn("This review is read-only. Use :MimoriReview to return to its parent.")
+  end
   local c = chats[status.key(ref)]
   if t.parent and (not c or not valid(c.buf) or fn.bufwinid(c.buf) == -1) then
     M.open(ref)
@@ -1501,7 +1857,7 @@ function M.reply(text, target)
   if failed and (not text or text == "") then
     text = data.Draft
   end
-  if t.parent and t.run == "" and not t.resumable then
+  if t.parent and not t.delegated and t.run == "" and not t.resumable then
     local parent = status.find(t.parent)
     if not parent or parent.stale or parent.archived or t.archived then
       warn("Reopen the parent thread to retry /btw")
@@ -1598,6 +1954,9 @@ local function append(d, text)
 end
 
 function M.context(request)
+  if request and request.source == "delegation" then
+    return agents.task(request.target, M.open, reader.origin())
+  end
   local d, ref = current_draft(), selected()
   local t = ref and status.find(ref)
   local original = api.nvim_get_current_buf()
@@ -1612,6 +1971,8 @@ function M.context(request)
       compose(d.ref, d.profile, nil, d.cwd, { key = d.key, btw = d.btw })
     elseif list and list.buf == original then
       M.open(nil, all)
+    elseif board and board.buf == original then
+      M.board()
     elseif ref and status.find(ref) then
       M.open(ref)
     elseif from_work then
@@ -1625,12 +1986,14 @@ function M.context(request)
     key = key,
     cwd = cwd,
     ref = ref or (d and not d.btw and d.ref),
+    reviews = t and t.reviews and not t.reviewer,
     buffer = buffer,
     show = show,
     render = render,
     bind = bind,
     hint = hint,
     close = back,
+    on_item = board and board.buf == original and board.remember or nil,
     work = M.work,
     session = M.open,
     add = function(text)
@@ -1790,6 +2153,11 @@ function M.profile()
   end)
 end
 function M.close()
+  mounts = {}
+  if board then
+    board.close()
+    board = nil
+  end
   context.close()
   voice.cancel()
   if group then
@@ -1806,12 +2174,21 @@ function M.setup(config)
   opts = config
   context.setup(config)
   group = api.nvim_create_augroup("MimoriUI", { clear = true })
+  api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    callback = function(args)
+      mounts[tonumber(args.match)] = nil
+    end,
+  })
   voice.setup(opts.voice, group, header)
   panel = opts.panel and require("mimori.panel").new(opts.panel, group)
   scrollback = panel and input_view.new(opts.panel, group)
   api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = group,
     callback = function()
+      if board then
+        board.sync()
+      end
       for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
         local buf = api.nvim_win_get_buf(win)
         local d = vim.bo[buf].filetype == "mimori-input" and current_draft(buf)

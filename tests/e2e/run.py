@@ -1,4 +1,4 @@
-"""Run three isolated editors against the real Goda host and a local Codex fixture."""
+"""Run isolated editors against the real Goda host and local Codex fixtures."""
 import argparse
 import fcntl
 import hashlib
@@ -49,12 +49,13 @@ def stop_daemon(home):
         endpoint.parent.rmdir()
 
 
-def check(home, args):
+def check(home, args, review=False):
     (home / "project").mkdir()
     (home / "bin").mkdir()
     (home / "alias").symlink_to(home / "state", target_is_directory=True)
     codex = home / "bin/codex"
-    codex.write_text(f"#!{sys.executable}\n" + (here / "codex.py").read_text())
+    fixture = "review.py" if review else "codex.py"
+    codex.write_text(f"#!{sys.executable}\n" + (here / fixture).read_text())
     codex.chmod(0o700)
     nvim = shutil.which("nvim")
     assert nvim, "nvim must be on PATH"
@@ -63,7 +64,7 @@ def check(home, args):
         env = dict(HOME=home, PATH=codex.parent, NVIM_APPNAME=f"nvim-{step}",
                    FIXTURE_PROVIDER_KEY="test-only",
                    MIMORI_TEST_HOST=args.host.resolve(), MIMORI_TEST_STEP=step,
-                   MIMORI_STATE_DIR=home / ("alias" if step == "approve" else "state"),
+                   MIMORI_STATE_DIR=home / ("alias" if step in ("approve", "answer") else "state"),
                    MIMORI_TEST_CLAUDE="1" if args.with_claude else "0",
                    MIMORI_TEST_GODA=args.goda.resolve(), MIMORI_TEST_PLUGIN=args.plugin.resolve())
         if args.work_cli:
@@ -74,6 +75,19 @@ def check(home, args):
         events = (home / "events").read_text().splitlines()
         assert events == expected, (step, events)
 
+    if review:
+        started = ["spawn", "request", "reviewer"]
+        done = started + ["answered", "continued"]
+        try:
+            editor("delegate", started)
+            editor("answer", done)
+            stop_daemon(home)
+            editor("restored", done)
+            for name in ("orchestration.db", "codex/threads.json"):
+                assert b"private-" not in (home / "state" / name).read_bytes()
+        finally:
+            stop_daemon(home)
+        return
     launch = ["spawn", "initialize"]
     started = launch + ["thread/start", "first"]
     answered = started + ["thread/fork", "question", "more", "accept", "blue", "sketch revised"] + launch + ["model/list", "follow-up"]
@@ -102,6 +116,8 @@ if __name__ == "__main__":
     parser.add_argument("plugin", type=Path, nargs="?", default=here.parents[1])
     parser.add_argument("--with-claude", action="store_true", help="exercise a host built with the Claude SDK")
     parser.add_argument("--work-cli", type=Path, help="test work snapshots with this mimori executable")
-    with tempfile.TemporaryDirectory() as tmp:
-        check(Path(tmp).resolve(), parser.parse_args())
-    print("Goda harness selection, approval, reconnect, question, process reuse, steer, history, resume and interrupt passed")
+    args = parser.parse_args()
+    for review in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            check(Path(tmp).resolve(), args, review)
+    print("Goda harness selection, approval, reconnect, question, process reuse, steer, history, resume, interrupt and review passed")

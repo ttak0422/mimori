@@ -22,14 +22,15 @@ import (
 
 type Query struct {
 	Source, Target, Search, Vault, ExpectedVault string
-	List                                         bool
+	List, Summary, Graph                         bool
 	Limit                                        int
 }
 
 type Result struct {
-	Items    []Item   `json:"items"`
-	More     bool     `json:"more,omitempty"`
-	Warnings []string `json:"warnings,omitempty"`
+	Items    []Item     `json:"items"`
+	Graph    *PullGraph `json:"graph,omitempty"`
+	More     bool       `json:"more,omitempty"`
+	Warnings []string   `json:"warnings,omitempty"`
 }
 
 type Item struct {
@@ -45,6 +46,7 @@ type Item struct {
 	Updated  string    `json:"updated,omitempty"`
 	Checks   []Check   `json:"checks,omitempty"`
 	Comments []Comment `json:"comments,omitempty"`
+	Pull     *PullNode `json:"pull,omitempty"`
 }
 
 type Check struct {
@@ -68,6 +70,12 @@ func Fetch(ctx context.Context, q Query) (Result, error) {
 	}
 	if (q.Target != "" && (q.Search != "" || q.List)) || (q.List && q.Search != "") {
 		return Result{}, errors.New("choose a target or a list/search")
+	}
+	if q.Summary && (q.Source != "github-pr" || q.Target == "") {
+		return Result{}, errors.New("summary requires a GitHub PR target")
+	}
+	if q.Graph && (q.Source != "github-pr" || q.Summary || q.Target == "") {
+		return Result{}, errors.New("graph requires a GitHub PR URL without --summary")
 	}
 	if (q.Vault != "" || q.ExpectedVault != "") && q.Source != "track" {
 		return Result{}, errors.New("vault is only valid for Track")
@@ -110,7 +118,7 @@ func Fetch(ctx context.Context, q Query) (Result, error) {
 			return Result{}, fmt.Errorf("%s: %w", q.Source, err)
 		}
 	}
-	if q.Target != "" && len(r.Items) != 1 {
+	if q.Target != "" && !q.Graph && len(r.Items) != 1 {
 		return Result{}, fmt.Errorf("%s: target unavailable", q.Source)
 	}
 	return r, nil
@@ -150,16 +158,30 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
+type directoryKey struct{}
+
+// WithDirectory binds a tool invocation to its owning thread's verified
+// checkout. A daemon may serve many checkouts and must never call os.Chdir.
+func WithDirectory(ctx context.Context, path string) context.Context {
+	return context.WithValue(ctx, directoryKey{}, path)
+}
+
 // Execute an argv directly. Bound output, do not allow interactive prompts,
 // and reap stalled children even when the editor goes away.
-func command(ctx context.Context, name string, args []string, env []string, input io.Reader) ([]byte, error) {
+func cliCommand(ctx context.Context, name string, args []string, env []string, input io.Reader) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir, _ = ctx.Value(directoryKey{}).(string)
 	if env == nil {
 		env = environment()
 	}
 	cmd.Env = env
 	cmd.Stdin = input
 	cmd.WaitDelay = time.Second
+	return cmd
+}
+
+func command(ctx context.Context, name string, args []string, env []string, input io.Reader) ([]byte, error) {
+	cmd := cliCommand(ctx, name, args, env, input)
 	out, diag := limitedBuffer{limit: maxResponse}, limitedBuffer{limit: 8192}
 	cmd.Stdout, cmd.Stderr = &out, &diag
 	if err := cmd.Run(); err != nil {
@@ -169,11 +191,11 @@ func command(ctx context.Context, name string, args []string, env []string, inpu
 		if out.overflow || diag.overflow {
 			return nil, fmt.Errorf("%s: response too large", name)
 		}
-		msg := oneLine(diag.buf.String())
+		msg := oneLine(redact(diag.buf.String()))
 		if name == "track" {
 			var failure struct{ Error string }
 			if json.Unmarshal(out.buf.Bytes(), &failure) == nil && failure.Error != "" {
-				msg = oneLine(failure.Error)
+				msg = oneLine(redact(failure.Error))
 			}
 		}
 		if msg != "" {
@@ -186,7 +208,7 @@ func command(ctx context.Context, name string, args []string, env []string, inpu
 
 func environment(exclude ...string) []string {
 	// Do not export credentials for other services to git, gh or track.
-	exclude = append(exclude, "MIMORI_LINEAR_API_KEY=", "MIMORI_ATLASSIAN_TOKEN=", "MIMORI_BITBUCKET_TOKEN=")
+	exclude = append(exclude, "MIMORI_LINEAR_API_KEY=", "MIMORI_ATLASSIAN_TOKEN=", "MIMORI_BITBUCKET_TOKEN=", "ANTHROPIC_API_KEY=", "OPENAI_API_KEY=", "AWS_SECRET_ACCESS_KEY=", "AWS_SESSION_TOKEN=", "MIMORI_SECRET_", "MIMORI_MCP_")
 	var env []string
 next:
 	for _, kv := range os.Environ() {

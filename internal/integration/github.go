@@ -23,6 +23,8 @@ type githubItem struct {
 	Number                                  int
 	Title, URL, State, Body, UpdatedAt      string
 	HeadRefOid, HeadRefName, ReviewDecision string
+	BaseRefName, BaseRefOid                 string
+	IsCrossRepository                       bool
 	IsDraft                                 bool
 	Comments, Reviews                       []githubComment
 	StatusCheckRollup                       []struct {
@@ -30,10 +32,12 @@ type githubItem struct {
 	}
 }
 
-func gh(ctx context.Context, input io.Reader, args ...string) ([]byte, error) {
-	env := append(environment("GH_PROMPT_DISABLED=", "GH_PAGER=", "GH_DEBUG=", "GH_FORCE_TTY=", "GH_NO_UPDATE_NOTIFIER="),
+func ghEnvironment() []string {
+	return append(environment("GH_PROMPT_DISABLED=", "GH_PAGER=", "GH_DEBUG=", "GH_FORCE_TTY=", "GH_NO_UPDATE_NOTIFIER="),
 		"GH_PROMPT_DISABLED=1", "GH_PAGER=cat", "GH_NO_UPDATE_NOTIFIER=1")
-	return command(ctx, "gh", args, env, input)
+}
+func gh(ctx context.Context, input io.Reader, args ...string) ([]byte, error) {
+	return command(ctx, "gh", args, ghEnvironment(), input)
 }
 
 func githubTarget(source, target string) (*url.URL, error) {
@@ -89,6 +93,9 @@ func (g githubItem) item(source string) (Item, error) {
 }
 
 func github(ctx context.Context, q Query) (Result, error) {
+	if q.Graph {
+		return pullGraph(ctx, q)
+	}
 	pr := q.Source == "github-pr"
 	kind := "issue"
 	if pr {
@@ -126,9 +133,13 @@ func github(ctx context.Context, q Query) (Result, error) {
 			return Result{}, err
 		}
 	}
-	fields += ",body,comments"
-	if pr {
-		fields += ",reviews,statusCheckRollup"
+	if q.Summary {
+		fields += ",statusCheckRollup"
+	} else {
+		fields += ",body,comments"
+		if pr {
+			fields += ",reviews,statusCheckRollup"
+		}
 	}
 	args := []string{kind, "view", "--json", fields}
 	if q.Target != "" {
@@ -149,7 +160,9 @@ func github(ctx context.Context, q Query) (Result, error) {
 	if q.Target != "" && q.Target != strconv.Itoa(row.Number) && !strings.EqualFold(q.Target, item.Target) {
 		return Result{}, errors.New("GitHub returned a different target")
 	}
-	if pr {
+	if q.Summary {
+		item.Body, item.Comments = "", nil
+	} else if pr {
 		// Review bodies do not include inline comments. A separate failure here
 		// must not erase an otherwise readable PR, review decision or checks.
 		if err = inlineComments(ctx, &item); err != nil {
@@ -187,49 +200,4 @@ func inlineComments(ctx context.Context, i *Item) error {
 		return errors.New("showing the 100 most recently updated inline comments")
 	}
 	return nil
-}
-
-// FailedLog reads a single GitHub Actions job selected from the displayed PR.
-// External check links are only for the browser, never input to gh.
-func FailedLog(ctx context.Context, pr, head, check string) (string, error) {
-	u, err := githubTarget("github-pr", pr)
-	if err != nil {
-		return "", err
-	}
-	base := strings.Split(u.Path, "/")
-	repo := base[1] + "/" + base[2]
-	job, err := url.Parse(check)
-	if err != nil || job.Scheme != "https" || job.User != nil || job.Host != u.Host || !sha.MatchString(head) {
-		return "", errors.New("expected a GitHub Actions job link")
-	}
-	parts := strings.Split(job.Path, "/")
-	if len(parts) != 8 || parts[1]+"/"+parts[2] != repo || parts[3] != "actions" || parts[4] != "runs" || !positive(parts[5]) || parts[6] != "job" {
-		return "", errors.New("expected a GitHub Actions job on this repository")
-	}
-	id := parts[7]
-	if !positive(id) {
-		return "", errors.New("invalid job ID")
-	}
-	var result struct {
-		SHA        string `json:"head_sha"`
-		ID         int64
-		Conclusion string
-	}
-	if err = githubRead(ctx, &result, "api", "--hostname", u.Host, "repos/"+repo+"/actions/jobs/"+id); err != nil {
-		return "", err
-	}
-	if result.SHA != head || strconv.FormatInt(result.ID, 10) != id || (result.Conclusion != "failure" && result.Conclusion != "timed_out") {
-		return "", errors.New("job does not match a failed check on the selected revision")
-	}
-	b, err := gh(ctx, nil, "run", "view", "--repo", u.Host+"/"+repo, "--job", id, "--log-failed")
-	if err != nil {
-		return "", err
-	}
-	if len(b) == 0 {
-		return "", errors.New("no failed steps available")
-	}
-	if len(b) > 128<<10 {
-		b = append([]byte("[Earlier output omitted]\n"), b[len(b)-(128<<10):]...)
-	}
-	return string(b), nil
 }

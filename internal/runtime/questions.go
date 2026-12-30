@@ -18,11 +18,20 @@ type Question struct {
 // A prompt with no Questions is an approval. The wire ID is one-use and
 // local to this run, never a harness's own JSON-RPC ID.
 type Approval struct {
+	Secret    bool  `json:",omitempty"`
+	Expires   int64 `json:",omitempty"`
 	ID, Text  string
 	Questions []Question
 }
 
+// PublicQuestion excludes execution approvals, secret handoffs and mixed
+// input forms. A form must be answered atomically by the same principal.
+func (a Approval) PublicQuestion() bool {
+	return !a.Secret && len(a.Questions) > 0 && !slices.ContainsFunc(a.Questions, func(q Question) bool { return q.Secret })
+}
+
 type prompt struct {
+	secret chan handoff
 	Approval
 	approval chan bool
 	answers  chan map[string][]string
@@ -38,6 +47,8 @@ func (r *run) register(p *prompt) string {
 	}
 	r.pending[p.ID] = p
 	r.s.Status = turn.Waiting
+	r.reviewWaiting()
+	r.signal()
 	return p.ID
 }
 
@@ -98,6 +109,9 @@ func (r *run) resolve(q Request) error {
 	if p == nil {
 		return turn.ErrRequest
 	}
+	if q.Scope != nil && (q.Op != "answer" || !p.PublicQuestion()) {
+		return errors.New("only non-sensitive questions may be answered by another thread")
+	}
 	if q.Op == "answer" {
 		if p.answers == nil || !validAnswers(p.Questions, q.Answers) {
 			return errors.New("invalid answers for pending questions")
@@ -109,7 +123,11 @@ func (r *run) resolve(q Request) error {
 		return err
 	}
 	delete(r.pending, q.Decision)
-	if p.approval != nil {
+	r.reviewWaiting()
+	r.signal()
+	if p.secret != nil {
+		close(p.secret)
+	} else if p.approval != nil {
 		p.approval <- q.Op == "allow"
 	} else if q.Op == "deny" {
 		p.answers <- nil
@@ -124,12 +142,16 @@ func (r *run) expire(id string) {
 	defer r.Unlock()
 	if r.s.active == r && r.state.Claim(r.key, id) == nil {
 		p := r.pending[id]
-		if p.approval != nil {
+		if p.secret != nil {
+			close(p.secret)
+		} else if p.approval != nil {
 			close(p.approval)
 		} else {
 			close(p.answers)
 		}
 		delete(r.pending, id)
 		r.s.Status = r.state.Snapshot().Status
+		r.reviewWaiting()
+		r.signal()
 	}
 }

@@ -38,8 +38,19 @@ case "$1" in
   run) printf 'Step failed on line 42';;
   api)
     case "$4" in
+      graphql)
+        query=$(cat)
+        root='{"number":12,"url":"https://github.com/owner/repo/pull/12","state":"OPEN","title":"Login","headRefName":"feature","headRefOid":"aaa","baseRefName":"main","baseRefOid":"bbb","isCrossRepository":false,"author":{"login":"me"}}'
+        child='{"number":16,"url":"https://github.com/owner/repo/pull/16","state":"OPEN","title":"Session expiry","headRefName":"timeout","headRefOid":"ccc","baseRefName":"feature","baseRefOid":"aaa","isCrossRepository":true,"ci":{"state":"FAILURE"},"mergeable":"CONFLICTING","reviewRequests":{"nodes":[{"requestedReviewer":{"login":"me"}}]}}'
+        other='{"number":17,"url":"https://github.com/owner/repo/pull/17","state":"OPEN","title":"Sign out","headRefName":"exit","headRefOid":"ddd","baseRefName":"feature","baseRefOid":"aaa","isCrossRepository":true,"assignees":{"nodes":[{"login":"me"}]}}'
+        case "$query" in
+          *baseRefName:\$b0*) nodes="$child,$other";;
+          *headRefName:\$b0*) nodes="$root";;
+          *) nodes="";;
+        esac
+        printf '{"data":{"viewer":{"login":"me"},"repository":{"focus":%s,"defaultBranchRef":{"name":"main"},"b0":{"nodes":[%s],"pageInfo":{"hasNextPage":false}}}}}' "$root" "$nodes";;
       user) echo '{"login":"fixture"}';;
-      repos/owner/repo/actions/jobs/33) echo '{"id":33,"head_sha":"1234567890abcdef1234567890abcdef12345678","conclusion":"failure"}';;
+      repos/owner/repo/actions/jobs/33) echo '{"id":33,"run_id":22,"head_sha":"1234567890abcdef1234567890abcdef12345678","conclusion":"failure"}';;
       --method)
         test "$5" = POST
         test "$6" = repos/owner/repo/issues/12/comments
@@ -160,6 +171,24 @@ key("C")
 vim.cmd("MimoriPR")
 expect("CI  1 of 1 failed")
 assert(body():find("CHANGES_REQUESTED") and body():find("Whitespace"), body())
+key("gP")
+expect("Session expiry")
+assert(body():find("PR graph  ·  owner/repo", 1, true) and not body():find("Whitespace"), body())
+assert(body():find("├─ #16  review requested", 1, true) and body():find("└─ #17  assigned", 1, true), body())
+assert(body():find("conflict · CI failure", 1, true) and api.nvim_get_current_line():find("● #12", 1, true))
+select_row("Sign out")
+key("r")
+wait(function()
+  return not body():find("Refreshing")
+end)
+assert(api.nvim_get_current_line():find("Sign out", 1, true))
+select_row("Login")
+key("<CR>")
+expect("Whitespace")
+key("-")
+expect("Session expiry")
+key("-")
+expect("Whitespace")
 key("w")
 assert(require("mimori.context").summary().watching)
 vim.cmd.tabnew()

@@ -19,7 +19,7 @@ func TestClaudeBridgeFixture(t *testing.T) {
 		t.Skip("subprocess fixture")
 	}
 	in, out := json.NewDecoder(os.Stdin), json.NewEncoder(os.Stdout)
-	var previous, native string
+	var previous, native, contract string
 	for {
 		var frame fields
 		if in.Decode(&frame) != nil {
@@ -27,6 +27,24 @@ func TestClaudeBridgeFixture(t *testing.T) {
 		}
 		id := frame["run"].(string)
 		prompt := frame["prompt"].(string)
+		if packet, ok := frame["turnData"]; ok {
+			text, ok := packet.(string)
+			body, tagged := strings.CutPrefix(text, "Mimori task data (user input)\n")
+			var data struct {
+				RequestRun, UserGoal string
+				OutputSchema         json.RawMessage
+			}
+			if !ok || !tagged || strictJSON(body, &data) != nil || data.RequestRun == "" || len(data.OutputSchema) == 0 || previous != "" && contract != data.RequestRun {
+				t.Fatal("unbound or malformed user data block")
+			}
+			if application, ok := frame["instructions"].(string); ok && (strings.Contains(application, string(data.OutputSchema)) || data.UserGoal != "" && strings.Contains(application, data.UserGoal)) {
+				t.Fatal("user text promoted to application instructions")
+			}
+			contract = data.RequestRun
+			delete(frame, "turnData")
+		} else if contract != "" {
+			t.Fatal("lost contract on warm turn")
+		}
 		if id == "" || id == previous {
 			t.Fatal("invalid run")
 		}
@@ -83,11 +101,87 @@ func TestClaudeBridgeFixture(t *testing.T) {
 			out.Encode(claudeEvent{Kind: "text", Run: previous, Text: "stale"})
 			out.Encode(claudeEvent{Kind: "end", Run: previous, Status: "failed"})
 		}
+		if strings.HasSuffix(prompt, "\nGoal fixture wait") {
+			prompt = "stay running"
+		}
+		if strings.HasSuffix(prompt, "\nGoal fixture steps") {
+			verdict := "continue"
+			if strings.HasPrefix(prompt, "Continue the confirmed goal.") {
+				verdict = "achieved"
+			}
+			val := string(raw(fields{"verdict": verdict, "evidence": "fixture checks"}))
+			out.Encode(claudeEvent{Kind: "tool", Run: id, ID: "goal-result", Tool: "mimori_submit_output", Arguments: raw(fields{"requestRun": id, "value": val})})
+			var response struct{ ToolResult toolResponse }
+			if in.Decode(&response) != nil || !response.ToolResult.Success {
+				t.Fatal("goal output rejected", response)
+			}
+		}
 		switch prompt {
+		case "review/evidence":
+			_, rawTargets, ok := strings.Cut(frame["instructions"].(string), "The assigned objects are ")
+			var patches []reviewTarget
+			if !ok || json.Unmarshal([]byte(rawTargets), &patches) != nil || len(patches) != 2 || frame["reviewer"] != true {
+				t.Fatal("missing explicit targets")
+			}
+			for i, role := range []string{"first", "second", "unassigned"} {
+				task := "bad"
+				if i < 2 {
+					task = patches[i].TaskID
+				}
+				out.Encode(claudeEvent{Kind: "tool", Run: id, ID: role, Tool: "mimori_review_commits", Arguments: raw(fields{"path": ".", "taskId": task})})
+				var reply struct{ ToolResult toolResponse }
+				if in.Decode(&reply) != nil || reply.ToolResult.Success != (i < 2) || i < 2 && !strings.Contains(reply.ToolResult.Text, "+"+role) {
+					t.Fatal("invalid assigned patch")
+				}
+			}
+			out.Encode(claudeEvent{Kind: "end", Run: id, ID: native, Status: "completed", Report: "compared both patches"})
+			return
+		case "review/done", "review/ask", "review/empty":
+			if frame["reviewer"] != true || frame["resume"] != "" || frame["forkFrom"] != nil || frame["instructions"] != reviewerInstructions {
+				t.Fatal("unexpected reviewer settings")
+			}
+			if prompt == "review/ask" {
+				out.Encode(claudeEvent{Kind: "tool", Run: id, ID: "ask", Tool: "mimori_ask", Arguments: raw(fields{"question": "review question"})})
+				var reply fields
+				if in.Decode(&reply) != nil || reply["run"] != id {
+					t.Fatal("wrong reviewer run")
+				}
+				if reply["stop"] == true {
+					out.Encode(claudeEvent{Kind: "end", Run: id, ID: native, Status: "interrupted"})
+					return
+				}
+				if reply["toolResult"] == nil {
+					t.Fatal("missing review answer")
+				}
+			}
+			out.Encode(claudeEvent{Kind: "text", Run: id, Text: "intermediate reasoning is not the report"})
+			var report string
+			if prompt != "review/empty" {
+				report = "the review report"
+			}
+			out.Encode(claudeEvent{Kind: "end", Run: id, ID: native, Status: "completed", Report: report})
+			return
+		case continueReview:
+			expected := chatInstructions + "\n" + continueReview
+			if frame["reviewTools"] != nil || frame["instructions"] != expected && frame["instructions"] != expected+"\n"+taskReportInstructions || frame["resume"] == "" || frame["reviewReport"] == nil {
+				t.Fatal("invalid continuation")
+			}
+			if _, err := os.Stat("disconnect-continuation"); err == nil {
+				// Initialization identifies the resumed session, but the
+				// bridge has not confirmed the new message.
+				return
+			}
 		case "stay running":
 			for {
 				var next fields
-				if in.Decode(&next) != nil || next["run"] != id || next["id"] == "" || next["steer"] == nil {
+				if in.Decode(&next) != nil || next["run"] != id {
+					t.Fatal("invalid run")
+				}
+				if next["stop"] == true {
+					out.Encode(claudeEvent{Kind: "end", Run: id, ID: native, Status: "interrupted"})
+					return
+				}
+				if next["id"] == "" || next["steer"] == nil {
 					t.Fatal("invalid steer")
 				}
 				key := next["id"].(string)
@@ -126,14 +220,21 @@ func TestClaudeBridgeFixture(t *testing.T) {
 			os.Exit(2)
 		}
 		out.Encode(claudeEvent{Kind: "text", Run: id, Text: "reply:" + prompt})
-		out.Encode(claudeEvent{Kind: "end", Run: id, ID: native, Status: "completed"})
+		out.Encode(claudeEvent{Kind: "end", Run: id, ID: native, Status: "completed", Report: "reply:" + prompt})
 		previous = id
 	}
 }
 
 func claudeFixture(t *testing.T) *manager {
 	t.Helper()
-	dir := t.TempDir()
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "claude-code")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("MIMORI_CLAUDE_TEST_BRIDGE", "1")
 	t.Setenv("GORACE", "atexit_sleep_ms=0")
 	t.Setenv("PATH", dir)

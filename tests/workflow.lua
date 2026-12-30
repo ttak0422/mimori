@@ -61,6 +61,33 @@ local chat = api.nvim_get_current_buf()
 key("GV<CR>")
 assert(vim.bo.filetype == "mimori-input" and text():find("> Previous answer", 1, true))
 local draft = api.nvim_get_current_buf()
+-- Only replace an audit command on selection. Edits during a delayed
+-- picker, cancellation, a quoted command and a fence must all survive.
+local pick_audit
+vim.ui.select = function(items, opts, choose)
+  assert(#items == 10 and opts.format_item(items[10]) == "CI critical path")
+  pick_audit = choose
+end
+api.nvim_buf_set_lines(0, 0, -1, false, { "/audit ビルド", "keep", "~~~", "/audit", "~~~", "> /audit" })
+api.nvim_win_set_cursor(0, { 1, 0 })
+key("<CR>")
+pick_audit(nil)
+assert(text():find("/audit ビルド", 1, true) and not sent)
+key("<CR>")
+api.nvim_buf_set_lines(0, 1, 2, false, { "edited" })
+local topics = require("mimori.audit").topics
+pick_audit(topics[1])
+assert(text():find("edited", 1, true) and not text():find("read%-only audit"))
+for _, topic in ipairs(topics) do
+  api.nvim_buf_set_lines(0, 0, 1, false, { "/audit ビルド" })
+  api.nvim_win_set_cursor(0, { 1, 0 })
+  key("<CR>")
+  pick_audit(topic)
+  assert(text():find("ビルド", 1, true) and text():find(topic[2], 1, true) and not sent)
+  assert(text():find("edited\n~~~\n/audit\n~~~\n> /audit", 1, true), text())
+  assert(not next(require("mimori.composer").commands(0)))
+  api.nvim_buf_set_lines(0, 0, 5, false, { "" })
+end
 api.nvim_buf_set_lines(0, 0, -1, false, { "/plan review this" })
 key("<CR>")
 assert(not sent and text() == "review this" and vim.b.mimori_header:find("Plan"))

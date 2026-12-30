@@ -4,6 +4,20 @@ local api = vim.api
 local M = {}
 local shells = {}
 
+-- Only count live shells opened by this editor, including hidden ones.
+function M.active()
+  local by_thread = {}
+  for _, buf in pairs(shells) do
+    if api.nvim_buf_is_loaded(buf) then
+      local key = vim.b[buf].mimori_shell_owner
+      if key then
+        by_thread[key] = (by_thread[key] or 0) + 1
+      end
+    end
+  end
+  return by_thread
+end
+
 function M.open(opts)
   local cwd = vim.uv.fs_realpath(opts.cwd)
   if not cwd or vim.fn.isdirectory(cwd) == 0 then
@@ -17,6 +31,7 @@ function M.open(opts)
     vim.bo[buf].bufhidden = "hide"
     vim.bo[buf].modeline = false
     vim.b[buf].mimori_terminal = true
+    vim.b[buf].mimori_shell_owner = opts.key
     shells[key] = buf
   end
   local source = api.nvim_get_current_win()

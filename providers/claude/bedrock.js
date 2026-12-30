@@ -1,4 +1,9 @@
-import { query } from "@anthropic-ai/claude-agent-sdk";
+import {
+  createSdkMcpServer,
+  query,
+  tool,
+} from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
 import { isAbsolute } from "node:path";
 
 // Only forward explicitly selected business credentials and configuration.
@@ -56,6 +61,35 @@ function legacyEnvironment(provider, env) {
   };
 }
 
+// All Mimori tools take only required string fields. The Go runtime owns
+// the caller identity, allowed operations, and validation of each value.
+function reviewServer(specs, call) {
+  const tools = specs.map(({ name, description, inputSchema }) => {
+    const shape = Object.fromEntries(
+      inputSchema.required.map((k) => [k, z.string()]),
+    );
+    return tool(
+      name,
+      description,
+      shape,
+      async (args, extra) => {
+        const result = await call(name, args, extra.signal);
+        return {
+          content: [
+            { type: "text", text: result?.text || "Tool call expired" },
+            ...(result?.success && result.image
+              ? [{ type: "image", data: result.image, mimeType: "image/png" }]
+              : []),
+          ],
+          isError: result?.success !== true,
+        };
+      },
+      { alwaysLoad: true },
+    );
+  });
+  return createSdkMcpServer({ name: "mimori", tools });
+}
+
 // A streamed prompt keeps one CLI alive across turns. A string prompt
 // retains the single-turn behavior used by the legacy adapters.
 export function start({
@@ -64,6 +98,10 @@ export function start({
   model,
   effort,
   plan,
+  reviewer,
+  reviewTools,
+  instructions,
+  callReview,
   prompt,
   resume,
   forkFrom,
@@ -92,9 +130,17 @@ export function start({
   let stopping = false;
   // Restrict the exposed tools too. User settings may pre-authorize tools
   // before canUseTool runs, and a prompt alone cannot enforce read-only use.
-  const enabled = plan
-    ? tools.filter((t) => ["Read", "Glob", "Grep", "AskUserQuestion"].includes(t))
-    : tools;
+  if (reviewer && (!streaming || resume || forkFrom || !reviewTools?.length))
+    throw new Error("Expected a fresh read-only reviewer");
+  const specs = streaming ? (reviewTools ?? []) : [];
+  const allowed = specs.map(({ name }) => "mcp__mimori__" + name);
+  const enabled = reviewer
+    ? []
+    : plan
+      ? tools.filter((t) =>
+          ["Read", "Glob", "Grep", "AskUserQuestion"].includes(t),
+        )
+      : tools;
   const q = query({
     prompt,
     options: {
@@ -112,19 +158,54 @@ export function start({
       forkSession: Boolean(forkFrom),
       tools: enabled,
       strictMcpConfig: true,
+      // On resume Claude may retain old definitions for prompt caching.
+      // Deny the namespace as well as omitting the server on a continuation.
+      ...(streaming && !specs.length && (instructions || forkFrom)
+        ? { disallowedTools: ["mcp__mimori"] }
+        : {}),
+      ...(specs.length
+        ? {
+            mcpServers: { mimori: reviewServer(specs, callReview) },
+          }
+        : {}),
+      ...(streaming && instructions
+        ? {
+            systemPrompt: reviewer
+              ? instructions
+              : {
+                  type: "preset",
+                  preset: "claude_code",
+                  append: instructions.replaceAll(
+                    /\bmimori_([a-z_]+)/g,
+                    "mcp__mimori__mimori_$1",
+                  ),
+                },
+          }
+        : {}),
+      ...(reviewer
+        ? {
+            persistSession: false,
+            settings: { disableAllHooks: true },
+            settingsDelivery: "initialize",
+          }
+        : {}),
       permissionMode: plan ? "plan" : "default",
       // The CLI's default workflow relies on a writable plan file.
       ...(plan
         ? {
-            planModeInstructions:
-              "Inspect the code and ask clarifying questions as needed. " +
-              "Mimori displays the plan in chat. Write, Edit and ExitPlanMode are unavailable. " +
-              "Return the full proposed plan and verification steps in your final message.",
+            planModeInstructions: reviewer
+              ? instructions
+              : "Inspect the code and ask clarifying questions as needed. " +
+                "Mimori displays the plan in chat. Write, Edit and ExitPlanMode are unavailable. " +
+                "Return the full proposed plan and verification steps in your final message.",
           }
         : {}),
       canUseTool: async (name, input, context) => {
         const deny = { behavior: "deny", message: "No active approval" };
         if (closed || stopping || context.signal.aborted) return deny;
+        if (allowed.includes(name))
+          return { behavior: "allow", updatedInput: input };
+        if (reviewer) return deny;
         if (plan && !enabled.includes(name))
           return { behavior: "deny", message: "Plan mode is read-only." };
         try {
@@ -168,6 +249,10 @@ export function start({
   }
   return {
     close,
+    async stopTask(id) {
+      if (closed || stopping) throw new Error("Closed Claude task");
+      await q.stopTask(id);
+    },
     async interrupt() {
       if (closed || stopping) return;
       stopping = true;

@@ -8,6 +8,7 @@ local commands = {
   { "/name", "Name this session", argument = true },
   { "/rename", "Rename this session", argument = true },
   { "/plan", "Plan the work first", argument = true },
+  { "/audit", "Draft a focused project audit", argument = true },
   { "/default", "Return to implementation", argument = true },
   { "/btw", "Ask in a separate conversation", argument = true },
   { "/file", "Insert a project file reference" },
@@ -25,6 +26,7 @@ local function available(d)
     local modern = d.profile and not d.profile.legacy
     if
       name == "/file"
+      or name == "/audit"
       or (name == "/voice" and voice.enabled())
       or name == naming
       or name == "/diff"
@@ -101,6 +103,33 @@ function M.menu(d, choose)
     if item and current(d, tick) then
       choose(item.word)
     end
+  end)
+end
+
+-- Templates are editable draft text. A cancelled picker keeps the command
+-- and any scope that was typed after it, just like any other unsent edit.
+function M.audit(d, scope, keep_line, resume)
+  local tick = api.nvim_buf_get_changedtick(d.buf)
+  local row = api.nvim_win_get_cursor(0)[1]
+  local audit = require("mimori.audit")
+  vim.ui.select(audit.topics, {
+    prompt = "Mimori · Draft an audit",
+    format_item = function(topic)
+      return topic[1]
+    end,
+  }, function(topic)
+    if not topic or not current(d, tick) or d.voice or not vim.bo[d.buf].modifiable then
+      return
+    end
+    local lines = audit.draft(topic, scope)
+    local first = row - 1
+    if keep_line and api.nvim_buf_get_lines(d.buf, first, row, false)[1] ~= "" then
+      first = row
+      table.insert(lines, 1, "")
+    end
+    api.nvim_buf_set_lines(d.buf, first, row, false, lines)
+    api.nvim_win_set_cursor(0, { first + #lines, #lines[#lines] })
+    resume(d)
   end)
 end
 
@@ -272,7 +301,16 @@ function M.attach(d, group)
         if slash then
           local _, fence = M.commands(d.buf, api.nvim_win_get_cursor(0)[1])
           if not fence then
-            fn.complete(slash, available(d))
+            -- A pasted or rapidly typed prefix may arrive in one event.
+            -- Native fuzzy filtering starts only on the next keystroke.
+            local items = available(d)
+            local query = api.nvim_get_current_line():sub(slash)
+            if #query > 1 then
+              items = fn.matchfuzzy(items, query, { key = "word" })
+            end
+            if #items > 0 then
+              fn.complete(slash, items)
+            end
           end
         elseif at and not d.listing then
           d.listing = true

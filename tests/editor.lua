@@ -160,6 +160,36 @@ assert(#snap.threads == 2 and snap.errors["claude-code"] == "gone" and snap.thre
 fail["claude-code"] = nil
 mimori.refresh()
 assert(not next(status.snapshot().errors))
+do
+  local original = client.request
+  local title = "保存時の親"
+  client.request = function(p, q, cb)
+    if p.id ~= "codex" then
+      return original(p, q, cb)
+    end
+    cb({
+      Threads = {
+        { ID = "review", Title = "Read-only review", ReviewID = "receipt", ParentID = "same", Status = "completed" },
+        { ID = "same", Title = title, ReviewChild = "review", Status = "completed" },
+      },
+    })
+  end
+  mimori.refresh()
+  local saved = status.snapshot()
+  title = "変更後の親"
+  mimori.refresh()
+  local function review_title(snapshot)
+    for _, row in ipairs(status.rows(snapshot, { show_status = false })) do
+      if row.ref.id == "review" then
+        return row.text
+      end
+    end
+  end
+  assert(review_title(saved) == "↳ Review · 保存時の親")
+  assert(review_title(status.snapshot()) == "↳ Review · 変更後の親")
+  client.request = original
+  mimori.refresh()
+end
 local function lines()
   return table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n")
 end
@@ -243,7 +273,20 @@ do
     local q = sent[#sent]
     assert(q.Op == (op == "rename" and op or op .. "-named") and q.Title == "UI" and q.Plan and q.Model == "small")
   end
-  assert(#sent == 3)
+  for _, enabled in ipairs({ false, true }) do
+    local err
+    transport_request(
+      { id = "codex", provider = "codex", dir = root },
+      { Op = "send", Reviews = enabled, Title = "Review", Model = "small", Plan = true },
+      function(r)
+        err = r.Error
+      end
+    )
+    assert(err:find("review settings", 1, true) and err:find("No message sent", 1, true))
+    local q = sent[#sent]
+    assert(q.Op == "send-reviews" and q.Reviews == enabled and q.Title == "Review" and q.Plan and q.Model == "small")
+  end
+  assert(#sent == 5)
 end
 
 -- A full-screen session keeps unsaved edits, the window layout and cursor

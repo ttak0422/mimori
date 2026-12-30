@@ -10,6 +10,7 @@ import (
 // as new deltas arrive or the builder is reset to trim old text.
 type transcript struct {
 	restored string
+	quoted   []byte // JSON for the immutable restored history, never for a live draft.
 	buf      strings.Builder
 }
 
@@ -21,6 +22,7 @@ func (t *transcript) String() string {
 }
 
 func (t *transcript) append(chunk string) {
+	t.quoted = nil
 	const limit, keep = 128 << 10, 96 << 10
 	current := t.String()
 	if len(current)+len(chunk) > limit {

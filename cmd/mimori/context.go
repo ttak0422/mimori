@@ -15,7 +15,7 @@ import (
 	"github.com/ttak0422/mimori/v2/internal/integration"
 )
 
-const contextUsage = "usage: mimori context {github-pr|github-issue|worktree|linear|jira|bitbucket|track|confluence} [--list | --query TEXT | --target ID_OR_URL] [--vault NAME_OR_PATH] [--limit N]"
+const contextUsage = "usage: mimori context {github-pr|github-issue|worktree|linear|jira|bitbucket|track|confluence} [--list | --query TEXT | --target ID_OR_URL] [--vault NAME_OR_PATH] [--limit N] [--summary | --graph]"
 
 func readContext(args []string, out io.Writer) error {
 	if len(args) == 0 {
@@ -31,6 +31,8 @@ func readContext(args []string, out io.Writer) error {
 	fs.StringVar(&q.Target, "target", "", "item ID, URL or path")
 	fs.StringVar(&q.Search, "query", "", "search terms")
 	fs.BoolVar(&q.List, "list", false, "list items")
+	fs.BoolVar(&q.Summary, "summary", false, "read PR status and checks without discussion")
+	fs.BoolVar(&q.Graph, "graph", false, "follow the open PRs connected to this GitHub PR URL")
 	fs.IntVar(&q.Limit, "limit", 20, "maximum results (1–50)")
 	fs.StringVar(&q.Vault, "vault", os.Getenv("MIMORI_TRACK_VAULT"), "Track registry name or absolute path")
 	fs.StringVar(&q.ExpectedVault, "expect-vault", "", "refuse a different vault root")

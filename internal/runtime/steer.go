@@ -11,10 +11,11 @@ import (
 // queue position until the harness acknowledges it. All state except the
 // channels is protected by the manager lock.
 type steer struct {
-	id, queued, text string
-	history          bool
-	deadline         time.Time
-	done             chan error
+	id, queued, text, receipt string
+	files                     []Attachment
+	history                   bool
+	deadline                  time.Time
+	done                      chan error
 }
 
 var errUnconfirmed = errors.New("steer not confirmed; check the conversation and queue before retrying")
@@ -22,6 +23,9 @@ var errUnconfirmed = errors.New("steer not confirmed; check the conversation and
 func (r *run) enableSteering() <-chan *steer {
 	r.Lock()
 	defer r.Unlock()
+	if r.s.ReviewID != "" {
+		return nil
+	}
 	r.steers = make(chan *steer, 1)
 	return r.steers
 }
@@ -52,6 +56,9 @@ func (s *session) steer(q Request) error {
 		}
 		for _, item := range s.queue {
 			if item.ID == q.Decision {
+				if item.Unconfirmed || item.Expires != 0 && item.Expires <= time.Now().UnixMilli() || q.Expected != "" && q.Expected != digest(item) {
+					return errors.New("queued message is expired, changed or unconfirmed")
+				}
 				p.queued = item.ID
 				q = item.request(q.Provider)
 				break
@@ -70,6 +77,34 @@ func (s *session) steer(q Request) error {
 	}
 	if next.Model != s.Model || next.Effort != s.Effort || next.Plan != s.Plan {
 		return errors.New("steer uses the running model, effort and mode; queue changes for the next turn")
+	}
+	if _, err := r.authorize(s.Summary, q.History); err != nil {
+		return err
+	}
+	if p.queued != "" {
+		for i, v := range s.queue {
+			if v.ID == p.queued && v.Expires != 0 {
+				s.queue[i].Unconfirmed = true
+				if err = r.save(); err != nil {
+					s.queue[i].Unconfirmed = false
+					return err
+				}
+			}
+		}
+	}
+	if q.Token != "" {
+		p.receipt = digest(q.Token)
+		s.receipts = append(s.receipts, Receipt{Key: p.receipt, Fingerprint: q.fingerprint, Run: s.Run, Route: "steer", State: "unconfirmed"})
+		if err := r.save(); err != nil {
+			s.receipts = s.receipts[:len(s.receipts)-1]
+			return err
+		}
+	}
+	// A second editor may send while this call is waiting for the provider.
+	// Reserve these one-shot files before releasing the manager lock.
+	for _, id := range q.Attachments {
+		p.files = append(p.files, s.attachments[id])
+		delete(s.attachments, id)
 	}
 	p.text, p.history = q.Prompt, q.History
 	p.deadline = time.Now().Add(3 * time.Second)
@@ -109,12 +144,52 @@ func (r *run) acknowledgeSteer(id string, err error) {
 func (r *run) resolveSteer(err error) {
 	p := r.steering
 	r.steering = nil
+	for _, file := range p.files {
+		if err != nil && !errors.Is(err, errUnconfirmed) && file.Expires > time.Now().UnixMilli() {
+			r.s.attachments[file.ID] = file
+		} else {
+			clear(file.body)
+		}
+	}
+	if p.receipt != "" || p.queued != "" && err == nil {
+		for i := range r.s.receipts {
+			rec := &r.s.receipts[i]
+			if p.queued != "" && p.queued == rec.Item && err == nil {
+				rec.Run, rec.Route, rec.State = r.key.Turn, "steer", "acknowledged"
+			}
+			if p.receipt != "" && p.receipt == rec.Key {
+				if err == nil {
+					rec.State = "acknowledged"
+				} else if !errors.Is(err, errUnconfirmed) {
+					rec.State = "rejected"
+				}
+			}
+		}
+	}
+	if err != nil && p.queued != "" {
+		for i, item := range r.s.queue {
+			if item.ID == p.queued {
+				r.s.queue[i].Unconfirmed = errors.Is(err, errUnconfirmed)
+				if r.s.queue[i].Unconfirmed {
+					r.s.NeedInput = true
+					r.s.PausedReason = "correction delivery unconfirmed"
+				}
+				if item.Expires != 0 {
+					r.checkpoint()
+				}
+			}
+		}
+	}
 	if err == nil {
 		if p.queued != "" {
 			r.s.removeQueued(p.queued)
+			r.checkpoint()
 		}
-		r.s.appendText("\nYou · Steer\n"+p.text+"\n\n"+r.provider+"\n", r.s.keep && p.history)
+		r.s.appendText("\nYou · Steer\n"+p.text+"\n\n"+r.driver()+"\n", r.s.keep && p.history)
 		r.s.Updated = time.Now().UnixMilli()
+	}
+	if p.receipt != "" {
+		r.checkpoint()
 	}
 	p.done <- err
 }

@@ -59,6 +59,34 @@ func TestWorkCLI(t *testing.T) {
 	if _, err := os.Stat(other); !os.IsNotExist(err) {
 		t.Fatalf("list created state: %v", err)
 	}
+	var board []work.BoardEntry
+	call(&board, "list", "--board", "--state-dir", other)
+	if _, err := os.Stat(other); !os.IsNotExist(err) || board == nil || len(board) != 0 {
+		t.Fatalf("board created state: %v %v", err, board)
+	}
+	call(&done, "block", "--id", first.ID, "--text", "Waiting for design")
+	call(&done, "attach", "--id", first.ID, "--source", "track", "--vault", root, "--target", "76", "--title", "private title")
+	for range 6 {
+		call(&done, "report", "--id", first.ID, "--text", "private progress")
+	}
+	call(&done, "start", "--project", "other", "--text", "unlinked")
+	call(&board, "list", "--board")
+	if len(board) != 1 || board[0].Project != "mimori" || board[0].Blocked != "Waiting for design" ||
+		len(board[0].Sessions) != 1 || board[0].Sessions[0].ID != "s" || len(board[0].References) != 1 ||
+		board[0].References[0].Vault != root || board[0].References[0].Title != "" {
+		t.Fatal(board)
+	}
+	call(&done, "resume", "--id", first.ID)
+	board = nil
+	call(&board, "list", "--board", "--project", "mimori")
+	if len(board) != 1 || board[0].Blocked != "" {
+		t.Fatal(board)
+	}
+	call(&done, "complete", "--id", first.ID)
+	call(&board, "list", "--board")
+	if len(board) != 0 {
+		t.Fatal(board)
+	}
 }
 
 func TestLostOutput(t *testing.T) {
@@ -77,6 +105,63 @@ func TestLostOutput(t *testing.T) {
 	rows, err := work.List(t.Context(), dir, "", -1)
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("retry: %v, %v", rows, err)
+	}
+}
+
+func TestVerificationCLI(t *testing.T) {
+	t.Setenv("MIMORI_STATE_DIR", filepath.Join(t.TempDir(), "personal"))
+	runWork := func(dst any, args ...string) {
+		t.Helper()
+		var out bytes.Buffer
+		err := run(append([]string{"work"}, args...), &out)
+		if dst == nil {
+			if err == nil || out.Len() != 0 {
+				t.Fatalf("accepted %q", args)
+			}
+			return
+		}
+		if err != nil || json.Unmarshal(out.Bytes(), dst) != nil {
+			t.Fatalf("%q: %s, %v", args, out.String(), err)
+		}
+	}
+	var w work.Work
+	runWork(&w, "start", "--project", "editor", "--text", "Resize")
+	runWork(&w, "link", "--id", w.ID, "--provider", "codex", "--session", "same")
+	runWork(&w, "expect", "--id", w.ID, "--text", "load 100 sessions", "--before", "300", "--at-most", "200", "--unit", "ms", "--if-seq", "2")
+	if len(w.Tasks) != 1 || w.Checks["1"].Before != "300" {
+		t.Fatal(w)
+	}
+	runWork(nil, "verify", "--id", w.ID, "--task", "1", "--result", "pass", "--by", "bench", "--text", "too slow")
+	runWork(nil, "verify", "--id", w.ID, "--task", "1", "--after", "100", "--by", "bench", "--text", "stale", "--if-seq", "2")
+	runWork(nil, "verify", "--id", w.ID, "--task", "1", "--after", "100", "--by", "bench")
+	runWork(nil, "done", "--id", w.ID, "--task", "1")
+	runWork(&w, "verify", "--id", w.ID, "--task", "1", "--after", "198.7", "--by", "bench", "--text", "trial 1", "--if-seq", "3")
+	if w.Checks["1"].Latest.Result != "pass" || w.Tasks[0].Done {
+		t.Fatal(w)
+	}
+	var linked []work.Work
+	runWork(nil, "list", "--provider", "codex")
+	runWork(nil, "list", "--session", "same")
+	runWork(nil, "list", "--provider", "codex", "--session", "same", "--board")
+	runWork(&linked, "list", "--provider", "claude-code", "--session", "same")
+	if len(linked) != 0 {
+		t.Fatal(linked)
+	}
+	runWork(&linked, "list", "--provider", "codex", "--session", "same")
+	if len(linked) != 1 || linked[0].Checks["1"].Latest.Text != "trial 1" {
+		t.Fatal(linked)
+	}
+	runWork(&w, "done", "--id", w.ID, "--task", "1", "--if-seq", "4")
+	runWork(&w, "complete", "--id", w.ID)
+	var history []work.Activity
+	runWork(&history, "history", "--id", w.ID, "--task", "1")
+	if len(history) != 2 || history[0].Kind != "expect" || history[1].Verification.Check.Latest.Text != "trial 1" {
+		t.Fatal(history)
+	}
+	runWork(nil, "history", "--id", w.ID, "--task", "2")
+	runWork(&linked, "list", "--provider", "codex", "--session", "same")
+	if len(linked) != 0 {
+		t.Fatal(linked)
 	}
 }
 

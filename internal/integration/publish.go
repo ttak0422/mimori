@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -17,13 +18,19 @@ import (
 // A plan is a preview, not a capability. Validate the actor, destination
 // and revision again immediately before making the single remote write.
 type Plan struct {
-	Source  string `json:"source"`
-	Target  string `json:"target"`
-	Actor   string `json:"actor"`
-	Version string `json:"version"`
-	State   string `json:"state,omitempty"`
-	Branch  string `json:"branch,omitempty"`
-	Base    string `json:"base,omitempty"`
+	Source      string `json:"source"`
+	Target      string `json:"target"`
+	Actor       string `json:"actor"`
+	Version     string `json:"version"`
+	State       string `json:"state,omitempty"`
+	Branch      string `json:"branch,omitempty"`
+	Base        string `json:"base,omitempty"`
+	BaseVersion string `json:"base_version,omitempty"`
+	Revision    string `json:"revision,omitempty"`
+	Draft       bool   `json:"draft,omitempty"`
+	Fork        bool   `json:"fork,omitempty"`
+	Hook        string `json:"hook,omitempty"`
+	Remote      string `json:"remote,omitempty"`
 }
 
 type Publication struct {
@@ -32,6 +39,10 @@ type Publication struct {
 	Title   string `json:"title,omitempty"`
 	Body    string `json:"body,omitempty"`
 	ReplyTo int64  `json:"reply_to,omitempty"`
+	Method  string `json:"method,omitempty"`
+	Job     string `json:"job,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Stack   []Plan `json:"stack,omitempty"`
 }
 
 var sha = regexp.MustCompile("^[a-fA-F0-9]{40}$")
@@ -97,7 +108,7 @@ func Prepare(ctx context.Context, target string) (Plan, error) {
 		}
 		p = branch
 	} else {
-		kind, source, fields := "pr", "github-pr", "url,headRefOid,state"
+		kind, source, fields := "pr", "github-pr", "url,headRefOid,headRefName,baseRefName,baseRefOid,state,updatedAt,isDraft,isCrossRepository"
 		if _, err := githubTarget(source, target); err != nil {
 			kind, source, fields = "issue", "github-issue", "url,updatedAt,state"
 			if _, err := githubTarget(source, target); err != nil {
@@ -114,6 +125,8 @@ func Prepare(ctx context.Context, target string) (Plan, error) {
 		p = Plan{Source: source, Target: target, State: object.State, Version: object.UpdatedAt}
 		if kind == "pr" {
 			p.Version = object.HeadRefOid
+			p.Branch, p.Base, p.BaseVersion, p.Revision = object.HeadRefName, object.BaseRefName, object.BaseRefOid, object.UpdatedAt
+			p.Draft, p.Fork = object.IsDraft, object.IsCrossRepository
 			if !sha.MatchString(p.Version) {
 				return Plan{}, errors.New("invalid pull request head")
 			}
@@ -134,9 +147,25 @@ func Prepare(ctx context.Context, target string) (Plan, error) {
 	return p, nil
 }
 
-func Publish(ctx context.Context, in Publication) (string, error) {
+func (l Ledger) Publish(ctx context.Context, in Publication) (string, error) {
 	if len(in.Body) > 65536 || strings.ContainsRune(in.Body, 0) {
 		return "", errors.New("invalid comment or body")
+	}
+	if in.Action == "push" {
+		return l.push(ctx, in)
+	}
+	if err := checkPublication(in); err != nil {
+		return "", err
+	}
+	if len(in.Stack) > 0 {
+		targets := make([]string, len(in.Stack))
+		for i, p := range in.Stack {
+			targets[i] = p.Target
+		}
+		fresh, err := Stack(ctx, targets)
+		if err != nil || !slices.Equal(fresh, in.Stack) || !slices.Contains(fresh, in.Plan) {
+			return "", errors.New("recheck the complete pull request stack")
+		}
 	}
 	lookup := in.Plan.Target
 	if in.Action == "create-pr" {
@@ -164,11 +193,16 @@ func Publish(ctx context.Context, in Publication) (string, error) {
 		endpoint = base + "/pulls"
 		payload = map[string]any{"head": p.Branch, "base": p.Base, "title": in.Title, "body": in.Body, "draft": true}
 	} else {
-		if in.Title != "" {
+		if in.Title != "" && in.Action != "edit" {
 			return "", errors.New("unexpected title")
 		}
 		number := parts[4]
 		switch in.Action {
+		case "edit", "ready", "update-branch", "merge", "queue", "rerun":
+			if p.Source != "github-pr" || p.State != "OPEN" {
+				return "", errors.New("select an open PR")
+			}
+			return l.changePull(ctx, in, u, base, number)
 		case "close-issue", "reopen-issue":
 			if p.Source != "github-issue" || in.Body != "" {
 				return "", errors.New("expected an issue state change")
@@ -235,13 +269,15 @@ func Publish(ctx context.Context, in Publication) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	raw, err := gh(ctx, bytes.NewReader(b), "api", "--hostname", u.Host, "--method", method, endpoint, "--input", "-")
-	var result struct {
-		URL string `json:"html_url"`
-	}
-	if err != nil || json.Unmarshal(raw, &result) != nil || !strings.HasPrefix(result.URL, "https://"+u.Host+"/") {
-		// Never retry a timed-out POST. The caller must inspect the destination.
-		return "", errors.New("GitHub write not confirmed; check " + p.Target + " before retrying")
-	}
-	return result.URL, nil
+	return l.apply(ctx, publicationIntent(in), func() (string, error) {
+		raw, err := gh(ctx, bytes.NewReader(b), "api", "--hostname", u.Host, "--method", method, endpoint, "--input", "-")
+		var result struct {
+			URL string `json:"html_url"`
+		}
+		if err != nil || json.Unmarshal(raw, &result) != nil || !strings.HasPrefix(result.URL, "https://"+u.Host+"/") {
+			// Never retry a timed-out POST. The caller must inspect the destination.
+			return "", errors.New("GitHub write not confirmed; check " + p.Target + " before retrying")
+		}
+		return result.URL, nil
+	})
 }

@@ -163,6 +163,15 @@ refresh = function(v, background)
     return
   end
   local ticket = {}
+  local anchor = page.query and page.query.graph and page.result and row(v).ref
+  local sequence = page.kind == "evidence" and page.result and active(v) and row(v).sequence
+  local focus = page.focus
+  if page.kind == "work" and page.result and not focus and active(v) then
+    local current = row(v)
+    if type(current.work) == "table" then
+      focus = { id = current.work.id, task = current.task and current.task.id }
+    end
+  end
   v.ticket, v.loading = ticket, true
   if not background then
     draw(v)
@@ -173,15 +182,32 @@ refresh = function(v, background)
     end
     v.ticket, v.loading, v.process = nil, false, nil
     local first = not page.result
-    if not err and page.kind == "work" then
+    if not err and (page.kind == "work" or page.kind == "evidence") then
       if not vim.islist(result) then
         err = "Invalid Work list"
+      elseif
+        page.kind == "evidence"
+        and (
+          #result == 0
+          or vim.iter(result):any(function(a)
+            return type(a) ~= "table"
+              or type(a.verification) ~= "table"
+              or a.verification.task ~= page.task.id
+              or type(a.verification.check) ~= "table"
+          end)
+        )
+      then
+        err = "Invalid verification history"
       else
         result = { items = result }
       end
     end
     local item
-    if not err and page.query and is_detail(page.query) then
+    if not err and page.query and page.query.graph then
+      if not require("mimori.context.graph").valid(result, page.query.target) then
+        err = "Invalid PR graph"
+      end
+    elseif not err and page.query and is_detail(page.query) then
       item = result.items[1]
       if #result.items ~= 1 or not item then
         err = "Missing detail"
@@ -221,10 +247,43 @@ refresh = function(v, background)
       -- Refreshing after another checkout cannot silently follow a different PR.
       if item then
         page.query = reference(item)
+        if v.host.on_item then
+          v.host.on_item(item)
+        end
       end
     end
     draw(v)
-    if first and not err then
+    if not err and sequence then
+      for i = 1, api.nvim_buf_line_count(v.buf) do
+        if v.rows[i] and v.rows[i].sequence == sequence then
+          return cursor(v, i)
+        end
+      end
+      cursor(v, 1)
+    elseif not err and page.kind == "work" and focus then
+      page.focus = nil
+      for i = 1, api.nvim_buf_line_count(v.buf) do
+        local entry = v.rows[i]
+        if entry and entry.work.id == focus.id and (not focus.task or entry.task and entry.task.id == focus.task) then
+          return cursor(v, i)
+        end
+      end
+      -- Don't move an action to a different Work record if this one vanished.
+      cursor(v, 1)
+    elseif not err and page.query and page.query.graph then
+      local target = anchor and anchor.target or result.graph.focus
+      local fallback
+      for i = 1, api.nvim_buf_line_count(v.buf) do
+        local ref = v.rows[i] and v.rows[i].ref
+        if ref and ref.target == target then
+          return cursor(v, i)
+        end
+        if ref and ref.target == result.graph.focus and not fallback then
+          fallback = i
+        end
+      end
+      cursor(v, fallback)
+    elseif first and not err then
       cursor(v, item and 1 or nil)
     end
   end
@@ -241,7 +300,11 @@ refresh = function(v, background)
       end
     )
   elseif page.kind == "work" then
-    v.process = client.work("list", { project = page.project }, receive)
+    local filter = page.session and { provider = page.session.profile, session = page.session.id }
+      or { project = page.project }
+    v.process = client.work("list", filter, receive)
+  elseif page.kind == "evidence" then
+    v.process = client.work("history", { id = page.id, task = page.task.id }, receive)
   else
     v.process = client.lookup(vim.tbl_extend("force", page.query, { cwd = v.host.cwd }), receive)
   end
@@ -283,7 +346,12 @@ local function open(v)
     return
   end
   local r = row(v)
-  if r.ref then
+  if r.ref and r.ref.source == "delegation" then
+    local page = v.page
+    return require("mimori.agents").task(r.ref.target, v.host.session, function()
+      return ready(v) and v.page == page
+    end)
+  elseif r.ref then
     navigate(v, { query = reference(r.ref) })
   elseif r.session then
     v.host.session(r.session)
@@ -315,6 +383,10 @@ local function write(v, action, fields, done)
   client.work(action, fields, function(record, err)
     v.writing = nil
     if err then
+      if fields["if-seq"] and alive(v) and v.page == page then
+        page.error = "Check Work before retrying · refresh to see current results"
+        draw(v)
+      end
       return warn(err .. ". Check Work before retrying.")
     end
     for _, p in ipairs(v.history) do
@@ -334,6 +406,35 @@ local function write(v, action, fields, done)
   end)
 end
 
+local function verify(v)
+  local page, r, win = v.page, row(v), api.nvim_get_current_win()
+  if page.kind == "evidence" and ready(v) then
+    if not r.previous then
+      return warn("Select the later of two failures under the same condition")
+    end
+    return v.host.add(require("mimori.verification").brief(r, "compare"))
+  end
+  if page.kind ~= "work" or not ready(v) or type(r.work) ~= "table" then
+    return warn("Select a current Work record or task")
+  end
+  if r.work.status == "completed" then
+    return warn("Resume completed work before editing")
+  end
+  require("mimori.verification").menu(r, {
+    current = function()
+      return ready(v) and v.page == page and api.nvim_get_current_win() == win and row(v) == r
+    end,
+    reviews = v.host.reviews,
+    draft = v.host.add,
+    save = function(action, fields)
+      write(v, action, fields, function(record)
+        page.focus = { id = r.work.id, task = fields.task or record.tasks[#record.tasks].id }
+        refresh(v)
+      end)
+    end,
+  })
+end
+
 local function create_work(v, done)
   local project = v.page.project
   prompt(v, "Project: ", project and project ~= "" and project or vim.fs.basename(v.host.cwd), function(project)
@@ -343,12 +444,23 @@ local function create_work(v, done)
   end)
 end
 
-local function link(v, session)
+local function link(v, session, task)
   if not ready(v) then
     return
   end
   local page, origin = v.page, v.host
   local ref = session and v.host.ref or page.item
+  if task then
+    local child = origin.ref and require("mimori.status").find(origin.ref)
+    if not child or not child.task_id or not child.parent or child.stale then
+      return warn("Open context from a delegated conversation")
+    end
+    ref = {
+      source = "delegation",
+      target = table.concat({ child.ref.profile, child.parent.id, child.task_id }, "/"),
+      title = child.title,
+    }
+  end
   if session and not v.host.ref then
     return warn("Open context from a saved conversation first")
   end
@@ -356,7 +468,7 @@ local function link(v, session)
     return warn("Open an item to attach it to Work")
   end
   local function current()
-    return ready(v) and v.page == page and v.host == origin and (session or page.item == ref)
+    return ready(v) and v.page == page and v.host == origin and (session or task or page.item == ref)
   end
   local function attach(w)
     if not current() then
@@ -375,7 +487,7 @@ local function link(v, session)
     end)
   end
   local selected = row(v).work
-  if type(selected) == "table" and session then
+  if type(selected) == "table" and session and not page.session then
     return attach(selected)
   end
   client.work("list", {}, function(items, err)
@@ -428,6 +540,9 @@ local function detach(v)
 end
 
 local function quote(v, visual)
+  if not visual and ready(v) and row(v).verification then
+    return v.host.add(require("mimori.verification").brief(row(v)))
+  end
   local item = v.page.item or v.page.source
   if not ready(v) or not item then
     return warn("Open a current item first")
@@ -462,7 +577,7 @@ local function publish(v)
     return warn("Open a GitHub item or worktree to publish")
   end
   stop_watch(v)
-  local selected = row(v).comment
+  local selected, check = row(v).comment, row(v).check
   require("mimori.context.github").start(v, selected, function()
     return ready(v) and v.page == page and v.page.item == item
   end, function(failure)
@@ -480,7 +595,7 @@ local function publish(v)
         refresh(v)
       end
     end
-  end)
+  end, check)
 end
 
 local function logs(v)
@@ -519,6 +634,9 @@ local function install(v)
   bind("context_add", "a", function()
     quote(v, true)
   end, "x")
+  bind("context_attach_task", "gD", function()
+    link(v, false, true)
+  end)
   bind("context_attach", "l", function()
     link(v, false)
   end)
@@ -534,14 +652,59 @@ local function install(v)
   bind("context_log", "gL", function()
     logs(v)
   end)
+  bind("pr_guide", "gG", function()
+    local item = v.page.item
+    if not ready(v) or not item or item.source ~= "github-pr" or not item.head then
+      return warn("Select a GitHub PR first")
+    end
+    local reader = require("mimori.reader")
+    local valid = reader.origin()
+    client.run({ "github", "guide", item.target, item.head }, v.host.cwd, function(guide, err)
+      if not valid() or v.page.item ~= item then
+        return
+      end
+      if err then
+        return warn(err)
+      end
+      reader.show(
+        table.concat({
+          item.target,
+          item.head,
+          guide.Focus,
+          guide.Summary,
+          table.concat(guide.Sections or {}, "\n"),
+          guide.Truncated and "Truncated" or "",
+        }, "\n\n"),
+        "Mimori · PR guide",
+        false
+      )
+    end)
+  end)
+  bind("pr_graph", "gP", function()
+    local ref = v.page.item or row(v).ref
+    if not ready(v) or not ref or ref.source ~= "github-pr" then
+      return warn("Select a GitHub PR first")
+    end
+    navigate(v, { query = { source = ref.source, target = ref.target, graph = true } })
+  end)
   bind("context_watch", "w", function()
     watch(v)
   end)
   bind("context_work", "W", function()
     navigate(v, { kind = "work" })
   end)
+  bind("work_verify", "gV", function()
+    verify(v)
+  end)
+  bind("work_history", "gH", function()
+    local r = row(v)
+    if not ready(v) or v.page.kind ~= "work" or not r.verification then
+      return warn("Select a task with a verification condition")
+    end
+    navigate(v, { kind = "evidence", id = r.work.id, task = r.task })
+  end)
   bind("new", "n", function()
-    if v.page.kind == "work" then
+    if v.page.kind == "work" and not v.page.session then
       create_work(v, function()
         refresh(v)
       end)
@@ -550,7 +713,9 @@ local function install(v)
   v.hints = function()
     local hint = v.host.hint
     local h = hint("open", "<CR>", "open")
-    if v.page.kind == "log" then
+    if v.page.kind == "evidence" then
+      h = hint("context_add", "a", "draft from record") .. hint("work_verify", "gV", "compare failures")
+    elseif v.page.kind == "log" then
       h = hint("context_add", "a", "draft")
     elseif v.page.item then
       h = h .. hint("context_add", "a", "draft") .. hint("context_attach", "l", "link")
@@ -561,11 +726,18 @@ local function install(v)
         h = h .. hint("context_publish", "p", "publish")
       end
       if v.page.item.source == "github-pr" then
-        h = h .. hint("context_log", "gL", "log")
+        h = h .. hint("pr_graph", "gP", "graph") .. hint("context_log", "gL", "log") .. hint("pr_guide", "gG", "guide")
         h = h .. hint("context_watch", "w", v.watching and "stop" or "watch")
       end
     elseif v.page.kind == "work" then
-      h = h .. hint("new", "n", "new") .. hint("context_detach", "x", "detach")
+      h = h
+        .. hint("work_verify", "gV", "verify")
+        .. hint("work_history", "gH", "history")
+        .. hint("context_add", "a", "draft check")
+        .. (v.page.session and hint("context_work", "W", "all work") or hint("new", "n", "new"))
+        .. hint("context_detach", "x", "detach")
+    elseif v.page.query and v.page.query.source == "github-pr" then
+      h = h .. hint("pr_graph", "gP", "graph") .. hint("context_search", "s", "search")
     else
       h = h .. hint("context_search", "s", "search")
     end

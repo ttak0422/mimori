@@ -124,7 +124,7 @@ func TestCodexFixture(t *testing.T) {
 				os.Exit(0)
 			}
 			reply(fields{"turn": fields{"id": id}})
-			if prompt == "stay running" {
+			if prompt == "stay running" || strings.HasSuffix(prompt, "\nGoal fixture wait") {
 				continue
 			}
 			if prompt == "model" || prompt == "reroute" || prompt == "plan" {

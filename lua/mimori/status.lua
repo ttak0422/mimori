@@ -10,6 +10,7 @@ local function key(ref)
 end
 M.key = key
 local labels = {
+  idle = { "Idle", "MimoriMuted" },
   running = { "Running", "MimoriRunning" },
   waiting = { "Approval", "MimoriWaiting" },
   stopping = { "Stopping", "MimoriWaiting" },
@@ -25,7 +26,7 @@ local function rank(t)
   if t.archived then
     return 6
   end
-  if t.status == "waiting" then
+  if t.status == "waiting" or (t.pending_children or 0) > 0 or t.needs_input then
     return 0
   end
   if t.stale or t.status == "disconnected" or t.status == "failed" then
@@ -46,17 +47,69 @@ local function order(a, b)
   if rank(a) ~= rank(b) then
     return rank(a) < rank(b)
   end
+  if a.pinned and b.pinned and (a.pin_order or 0) ~= (b.pin_order or 0) then
+    return (a.pin_order or 0) < (b.pin_order or 0)
+  end
   if a.updated ~= b.updated then
     return a.updated > b.updated
   end
   return key(a.ref) < key(b.ref)
 end
+function M.retry_time(t)
+  local at = t.retry_at or 0
+  if at > os.time() * 1000 then
+    return os.date("%H:%M:%S", math.ceil(at / 1000))
+  end
+end
 function M.label(t)
   if t.stale then
     return "Offline", "MimoriError"
   end
+  if t.transfer_pending then
+    return "Transfer pending", "MimoriWaiting"
+  end
+  if t.transferred then
+    return "Read-only · transferred", "Comment"
+  end
+  if (t.pending_children or 0) > 0 then
+    return "Input · " .. t.pending_children, "MimoriWaiting"
+  end
+  local retry = M.retry_time(t)
+  if
+    retry
+    and (t.run or "") == ""
+    and t.questions == 0
+    and t.approvals == 0
+    and (t.status == "failed" or t.status == "disconnected" or t.needs_input or t.goal_state == "limited")
+  then
+    return "Retry " .. retry, "MimoriWaiting"
+  end
+  if t.goal_state == "armed" then
+    return "Goal · next manual send", "MimoriWaiting"
+  end
+  if t.goal_state == "limited" then
+    return "Goal limit", "MimoriWaiting"
+  end
+  if t.needs_input then
+    return "Needs input", "MimoriWaiting"
+  end
   if t.questions > 0 then
     return "Question", "MimoriWaiting"
+  end
+  if t.reviewer and t.review_state == "needs_input" then
+    return "Review needs input", "MimoriWaiting"
+  end
+  if t.reviewer and (t.review_state == "unknown" or t.review_delivery == "unconfirmed") then
+    return "Review unconfirmed", "MimoriError"
+  end
+  if (t.active_children or 0) > 0 and (not t.review_child or t.active_children > 1) and t.run == "" then
+    return "Delegating", "MimoriRunning"
+  end
+  if t.review_child and t.review_state == "waiting" then
+    return "Reviewer asks", "MimoriWaiting"
+  end
+  if t.review_child and t.run == "" and t.review_active then
+    return "Reviewing", "MimoriRunning"
   end
   local item = labels[t.status] or { "Unknown", "MimoriMuted" }
   return item[1], item[2]
@@ -64,12 +117,72 @@ end
 function M.snapshot()
   return vim.deepcopy(view or { threads = {}, errors = {} })
 end
+-- An empty or unavailable profile is still a completed initial read.
+function M.ready()
+  for _, profile in ipairs(profiles.all) do
+    if not groups[profile.id] then
+      return false
+    end
+  end
+  return true
+end
 function M.find(ref)
   return index[key(ref)]
 end
+function M.relation(t)
+  if t.reviewer then
+    return "↳ Review · "
+  end
+  if t.delegated then
+    return "↳ " .. (t.role ~= "" and t.role or "Agent") .. " · "
+  end
+  return t.parent and "↳ BTW · " or ""
+end
+function M.counts(t)
+  local values = {}
+  for _, pair in ipairs({
+    { t.pending_children, "?" },
+    { (t.active_children or 0) + (t.native_children or 0), "▶" },
+    { t.unread_reports, "↓" },
+    { t.unknown_children, "!" },
+  }) do
+    if (pair[1] or 0) > 0 then
+      table.insert(values, pair[2] .. pair[1])
+    end
+  end
+  return table.concat(values, " ")
+end
+function M.visible(t, all)
+  if all then
+    return true
+  end
+  if t.archived then
+    return false
+  end
+  if
+    t.stale
+    or t.status == "waiting"
+    or t.status == "failed"
+    or t.status == "disconnected"
+    or (t.pending_children or 0) > 0
+    or (t.unknown_children or 0) > 0
+    or t.needs_input
+  then
+    return true
+  end
+  return not t.settled and not t.snoozed and (t.snoozed_until or 0) <= os.time() * 1000
+end
 function M.title(t)
   local pending = (t.queued or 0) > 0 and ("  +%d queued"):format(t.queued) or ""
-  return (t.parent and "↳ BTW · " or "") .. (t.plan and "Plan · " or "") .. t.title .. pending
+  local prefix = M.relation(t)
+  local counts = M.counts(t)
+  if counts ~= "" then
+    prefix = counts .. "  " .. prefix
+  end
+  if t.group and t.group ~= "" then
+    prefix = prefix .. "[" .. t.group .. "] "
+  end
+  return prefix .. (t.plan and "Plan · " or "") .. (t.review_parent_title or t.title) .. pending
 end
 
 function M.truncate(s, width)
@@ -100,7 +213,9 @@ function M.rows(snapshot, options)
   local lines = {}
   local hidden = 0
   for _, t in ipairs(snapshot.threads) do
-    if not t.archived or options.archived then
+    if
+      M.visible(t, options.archived) and (not t.delegated or options.expanded or not t.parent or not M.find(t.parent))
+    then
       if options.limit and #lines >= options.limit then
         hidden = hidden + 1
       else
@@ -128,7 +243,7 @@ end
 
 local function running()
   for _, t in ipairs(view.threads) do
-    if t.run ~= "" then
+    if t.run ~= "" or (t.active_children or 0) > 0 or (t.background or 0) > 0 or (t.unread_reports or 0) > 0 then
       return true
     end
   end
@@ -160,11 +275,63 @@ local function apply(p, r)
   local old = groups[p.id]
   if r.Threads then
     local g = { threads = {}, warning = r.Warning }
+    -- Resolve against this response, including when the reviewer comes
+    -- first. A retained snapshot must not read titles from a newer one.
+    local parent_titles = {}
+    for _, v in ipairs(r.Threads) do
+      if v.ReviewChild then
+        parent_titles[v.ID] = clean(v.Title)
+      end
+    end
     for _, v in ipairs(r.Threads) do
       local t = {
         ref = { profile = p.id, id = v.ID },
         parent = v.ParentID and { profile = p.id, id = v.ParentID } or nil,
-        resumable = (v.Native or "") ~= "",
+        reviews = v.Reviews or false,
+        reviewer = (v.ReviewID or "") ~= "",
+        review_parent_title = v.ReviewID and v.Title == "Read-only review" and parent_titles[v.ParentID] or nil,
+        review_child = v.ReviewChild and { profile = p.id, id = v.ReviewChild } or nil,
+        review_state = v.ReviewState,
+        review_delivery = v.ReviewDelivery,
+        review_active = v.ReviewState
+            and vim.tbl_contains({ "accepted", "starting", "running", "waiting", "stopping" }, v.ReviewState)
+          or false,
+        resumable = (v.Native or "") ~= "" or v.WaitingStart or false,
+        delegated = (v.TaskID or "") ~= "",
+        task_id = v.TaskID,
+        role = clean(v.Role),
+        driver = clean(v.Driver or p.id),
+        instance = clean(v.Instance),
+        project = clean(v.Project),
+        branch = clean(v.Branch),
+        active_children = v.ActiveChildren or 0,
+        native_children = v.NativeChildren or 0,
+        pending_children = v.PendingChildren or 0,
+        unknown_children = v.UnknownChildren or 0,
+        unread_reports = v.UnreadReports or 0,
+        goal_state = clean(v.GoalState),
+        goal_reason = clean(v.GoalReason),
+        goal_turns = v.GoalTurns or 0,
+        background = v.Background or 0,
+        waiting_jobs = v.WaitingJobs or 0,
+        snoozed_until = v.SnoozedUntil or 0,
+        snoozed = v.Snoozed or false,
+        pin_order = v.PinOrder or 0,
+        organize_after = clean(v.OrganizeAfter),
+        settled = v.Settled or false,
+        group = clean(v.Group),
+        transferred = v.Transferred or false,
+        external = (v.ExternalGrant or "") ~= "",
+        transfer_pending = v.TransferPending or false,
+        transfer_target = clean(v.TransferTarget),
+        transfer_thread = clean(v.TransferThread),
+        needs_input = v.NeedInput or false,
+        paused_reason = clean(v.PausedReason),
+        elapsed = v.ElapsedMS or 0,
+        tokens = v.UsedTokens or 0,
+        family_run = v.FamilyRun or "",
+        first_result = v.FirstResult or "",
+        retry_at = v.RetryAt or 0,
         plan = v.Plan or false,
         queued = v.Queued or 0,
         can_steer = v.CanSteer or false,
@@ -188,9 +355,10 @@ local function apply(p, r)
         opts.notify
         and prev
         and not prev.stale
-        and prev.run ~= ""
+        and (prev.run ~= "" or v.FirstNotify and t.first_result ~= "" and prev.first_result == "")
         and (
-          t.run == "" and (t.status == "failed" or t.status == "disconnected")
+          v.FirstNotify and t.first_result ~= "" and prev.first_result == "" and t.status == "completed"
+          or t.run == "" and (t.status == "failed" or t.status == "disconnected")
           or t.status == "waiting"
             and (prev.status ~= "waiting" or prev.questions ~= t.questions or prev.approvals ~= t.approvals)
         )
@@ -259,6 +427,31 @@ function M.request(ref, req, done, join)
       done(r, error_msg)
     end
   end, join)
+end
+
+-- Versioned reads return just the selected record. Merging that partial
+-- result as a full profile would make unrelated conversations disappear.
+function M.control(ref, action, options, done, write)
+  local profile = profiles.by_id[ref.profile]
+  if not profile then
+    return
+  end
+  local req = vim.tbl_extend("force", options or {}, { Op = "thread", Action = action, Protocol = 2, ID = ref.id })
+  client.request(profile, req, function(res)
+    local err = (res.Error or "") ~= "" and res.Error or nil
+    if not err and res.Protocol ~= 2 then
+      err = "Update the Mimori daemon to use this operation"
+    end
+    if err then
+      vim.notify("Mimori · " .. err, vim.log.levels.WARN)
+    end
+    if done then
+      done(res, err)
+    end
+    if write then
+      M.refresh()
+    end
+  end)
 end
 
 function M.refresh()

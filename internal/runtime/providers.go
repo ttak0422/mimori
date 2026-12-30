@@ -2,10 +2,12 @@ package runtime
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,6 +40,8 @@ func (r *run) watchInterrupt(transport context.Context, forceClose func()) func(
 		defer timer.Stop()
 		select {
 		case <-transport.Done():
+		case <-r.force:
+			forceClose()
 		case <-timer.C:
 			forceClose()
 		}
@@ -103,6 +107,8 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 	case <-c.ready:
 	}
 	var native, tid string
+	specs, instructions := r.tools()
+	reviewer := r.s.ReviewID != ""
 	withModel := func(args fields) fields {
 		if r.s.Model != "" {
 			args["model"] = r.s.Model
@@ -114,8 +120,22 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 		args := withModel(fields{
 			"threadId": native, "input": []fields{{"type": "text", "text": prompt}},
 		})
+		if data := r.turnData(); data != "" {
+			args["input"] = append(args["input"].([]fields), fields{"type": "text", "text": data})
+		}
 		if r.s.Effort != "" {
 			args["effort"] = r.s.Effort
+		}
+		if !reviewer && instructions != "" {
+			fragments := fields{"mimori": fields{"kind": "application", "value": instructions}}
+			if r.delivery != nil {
+				fragments["mimori_report"] = fields{"kind": "untrusted", "name": "independent_review", "value": string(raw(r.deliveryReports()))}
+			}
+			args["additionalContext"] = fragments
+		}
+		if reviewer {
+			args["approvalPolicy"] = "never"
+			args["sandboxPolicy"] = fields{"type": "readOnly", "networkAccess": false}
 		}
 		if err := r.s.codexMode(args); err != nil {
 			return err
@@ -151,6 +171,18 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 		} else if r.s.Native != "" {
 			method = "thread/resume"
 			args["threadId"] = r.s.Native
+		} else if len(specs) > 0 {
+			args["dynamicTools"] = specs
+			if reviewer {
+				// A read-only sandbox by itself still exposes the user's
+				// MCP servers and native delegation tools. Require isolation
+				// and verify that the harness actually applied it below.
+				args["sandbox"], args["approvalPolicy"] = "read-only", "never"
+				args["ephemeral"], args["isolatedDynamicTools"] = true, true
+				args["environments"], args["selectedCapabilityRoots"] = []any{}, []string{}
+				args["baseInstructions"] = "You are a read-only code reviewer."
+				args["developerInstructions"] = instructions
+			}
 		}
 		err = c.request("thread", method, withModel(args))
 	}
@@ -164,6 +196,14 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 		return c.send(cx.Frame{ID: json.RawMessage(id), Result: raw(fields{"decision": "decline"})})
 	}
 	a := approvals{map[string]string{}, make(chan answer)}
+	replies := make(toolReplies)
+	toolReply := func(id string, result toolResponse) error {
+		content := []fields{{"type": "inputText", "text": result.Text}}
+		if len(result.Image) > 0 {
+			content = append(content, fields{"type": "inputImage", "imageUrl": "data:image/png;base64," + base64.StdEncoding.EncodeToString(result.Image)})
+		}
+		return c.send(cx.Frame{ID: json.RawMessage(id), Result: raw(fields{"success": result.Success, "contentItems": content})})
+	}
 	var steers <-chan *steer
 	stop := r.ctx.Done()
 	stopping := false
@@ -208,11 +248,21 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 					return turn.Disconnected, err
 				}
 				continue
+			case result := <-replies:
+				if err := toolReply(result.id, result.result); err != nil {
+					return turn.Disconnected, err
+				}
+				continue
 			case x := <-a.replies:
 				if !a.live(x) {
 					continue
 				}
-				if err := c.send(cx.Frame{ID: json.RawMessage(x.id), Result: raw(x.codexResult(r.ctx.Err() != nil))}); err != nil {
+				if reviewer {
+					err = toolReply(x.id, x.reviewAnswer(r.ctx.Err() == nil))
+				} else {
+					err = c.send(cx.Frame{ID: json.RawMessage(x.id), Result: raw(x.codexResult(r.ctx.Err() != nil))})
+				}
+				if err != nil {
 					return turn.Disconnected, err
 				}
 				continue
@@ -249,6 +299,13 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 				Thread                 struct{ ID, ForkedFromID string }
 				Turn                   struct{ ID string }
 				Model, ReasoningEffort string
+				Cwd                    string
+				IsolatedDynamicTools   bool
+				ApprovalPolicy         json.RawMessage
+				Sandbox                struct {
+					Type          string
+					NetworkAccess bool
+				}
 			}
 			if f.Error != nil {
 				var problem struct{ Message string }
@@ -264,6 +321,13 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 			}
 			switch id {
 			case "thread":
+				if reviewer {
+					dir := session{Summary: Summary{Cwd: data.Cwd}, cwdID: r.s.cwdID}
+					if !data.IsolatedDynamicTools || data.Sandbox.Type != "readOnly" || data.Sandbox.NetworkAccess ||
+						string(data.ApprovalPolicy) != `"never"` || dir.checkDirectory() != nil {
+						return turn.Failed, errors.New("Codex did not confirm isolated read-only review support")
+					}
+				}
 				if source := data.Thread.ForkedFromID; r.forkFrom != "" && source != "" && source != r.forkFrom {
 					return turn.Disconnected, errors.New("Codex forked a different thread")
 				}
@@ -271,7 +335,8 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 				if _, err = c.bind(r.s.ID, native, true); err != nil {
 					return turn.Disconnected, err
 				}
-				if err = r.sessionID(native); err == nil {
+				registered := r.forkFrom == "" && slices.ContainsFunc(specs, func(t reviewTool) bool { return t.Name == outputTool.Name })
+				if err = r.sessionID(native, registered); err == nil {
 					r.s.codexModel, r.s.codexEffort = data.Model, data.ReasoningEffort
 					r.observedModel(data.Model)
 					if r.ctx.Err() != nil {
@@ -287,6 +352,7 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 				if stopping {
 					err = interrupt()
 				} else {
+					r.confirmReview()
 					deadline.Stop()
 					r.activity("Thinking")
 					steers = r.enableSteering()
@@ -299,10 +365,14 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 		}
 		var e struct {
 			ThreadID, TurnID, ItemID, Delta, ToModel string
+			TokenUsage                               struct{ Total, Last struct{ TotalTokens int64 } }
+			CallID, Namespace, Tool                  string
+			Arguments                                json.RawMessage
 			RequestID, Changes                       json.RawMessage
 			Item                                     struct {
-				ID, Type, Text, Command string
-				Changes                 json.RawMessage
+				collabItem
+				Text, Command, Phase string
+				Changes              json.RawMessage
 			}
 			Turn struct {
 				ID, Status string
@@ -318,6 +388,14 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 				return turn.Disconnected, errors.New("duplicate Codex request ID")
 			}
 			switch {
+			case valid && f.Method == "item/tool/call" && e.CallID != "" && e.Namespace == "":
+				var reply *toolResponse
+				reply, err = replies.dispatch(r, string(f.ID), e.Tool, e.Arguments, &a)
+				if err == nil && reply != nil {
+					err = toolReply(string(f.ID), *reply)
+				}
+			case reviewer:
+				err = c.send(cx.Frame{ID: f.ID, Error: raw(fields{"code": -32601, "message": "unavailable to the reviewer"})})
 			case valid && r.s.Plan && (f.Method == "item/fileChange/requestApproval" || f.Method == "item/commandExecution/requestApproval"):
 				err = c.send(cx.Frame{ID: f.ID, Result: raw(fields{"decision": "decline"})})
 				r.write("\n[Approval declined in Plan mode]\n")
@@ -367,6 +445,9 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 			continue
 		}
 		if tid != "" && e.TurnID == tid {
+			if e.Item.Type == "collabAgentToolCall" && (f.Method == "item/started" || f.Method == "item/completed") {
+				r.observeChildren(c, e.Item.collabItem)
+			}
 			var stale string
 			switch {
 			case f.Method == "item/started" && e.Item.Type == "fileChange":
@@ -383,6 +464,8 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 			}
 		}
 		switch f.Method {
+		case "thread/tokenUsage/updated":
+			r.usage(e.TokenUsage.Last.TotalTokens)
 		case "model/rerouted":
 			r.observedModel(e.ToModel)
 		case "item/agentMessage/delta":
@@ -399,6 +482,9 @@ func (r *run) codex(prompt string) (status turn.Status, err error) {
 				r.write("\n$ " + e.Item.Command + "\n")
 			}
 		case "item/completed":
+			if (e.Item.Type == "agentMessage" || e.Item.Type == "plan") && e.Item.Phase != "commentary" && strings.TrimSpace(e.Item.Text) != "" {
+				r.report = e.Item.Text
+			}
 			if e.Item.Type == "plan" {
 				r.write("\n## Proposed plan\n\n" + e.Item.Text + "\n")
 			} else if e.Item.Type == "agentMessage" {

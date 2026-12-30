@@ -10,7 +10,41 @@ function M.setup(opts)
   cli = config.cli or (dir and dir ~= "." and vim.fs.joinpath(dir, "mimori") or "mimori")
 end
 
-function M.run(args, cwd, done, input)
+-- Showing a selected figure can outlive an editor request. Pass only
+-- opaque references to the local CLI. HTML never becomes a command or path.
+function M.figure(ref, figure, failed)
+  local argv = {
+    cli,
+    "thread",
+    "artifact",
+    "--show",
+    "--state-dir",
+    state,
+    "--provider",
+    ref.profile,
+    "--id",
+    ref.id,
+    "--run",
+    figure.Run,
+    "--decision",
+    figure.ID,
+  }
+  local ok = pcall(
+    vim.system,
+    argv,
+    { text = true },
+    vim.schedule_wrap(function(r)
+      if r.code ~= 0 then
+        failed(vim.trim(r.stderr or "Figure unavailable"))
+      end
+    end)
+  )
+  if not ok then
+    failed("Unable to start the Mimori viewer")
+  end
+end
+
+function M.run(args, cwd, done, input, timeout)
   local argv = { cli }
   vim.list_extend(argv, args)
   local ok, proc = pcall(
@@ -20,7 +54,7 @@ function M.run(args, cwd, done, input)
       cwd = cwd,
       env = config.env,
       stdin = input,
-      timeout = 23000,
+      timeout = timeout or 23000,
       text = true,
     },
     vim.schedule_wrap(function(r)
@@ -50,6 +84,12 @@ function M.lookup(query, done)
   local argv = { "context", query.source }
   if query.list then
     table.insert(argv, "--list")
+  end
+  if query.summary then
+    table.insert(argv, "--summary")
+  end
+  if query.graph then
+    table.insert(argv, "--graph")
   end
   for _, key in ipairs({ "query", "target", "limit" }) do
     if query[key] then

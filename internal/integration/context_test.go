@@ -147,6 +147,25 @@ esac
 		t.Fatal(pr)
 	}
 	q.Target = pr.Target
+	q.Summary = true
+	r, err = Fetch(t.Context(), q)
+	if err != nil || len(r.Items) != 1 || len(r.Items[0].Checks) != 2 || r.Items[0].Review != pr.Review ||
+		r.Items[0].Head != pr.Head || r.Items[0].Body != "" || len(r.Items[0].Comments) != 0 {
+		t.Fatal(r, err)
+	}
+	before, _ := os.ReadFile(log)
+	last := strings.Split(strings.TrimSpace(string(before)), "\n")
+	args := last[len(last)-1]
+	if len(last) != 3 || !strings.Contains(args, "statusCheckRollup") ||
+		strings.Contains(args, "body") || strings.Contains(args, "comments") || strings.Contains(args, "reviews") {
+		t.Fatalf("unexpected PR summary reads: %s", before)
+	}
+	for _, bad := range []Query{{Source: "github-pr", Summary: true, Limit: 1}, {Source: "github-issue", Summary: true, Target: "12", Limit: 1}} {
+		if _, err := Fetch(t.Context(), bad); err == nil {
+			t.Fatal("unexpected summary scope", bad)
+		}
+	}
+	q.Summary = false
 	t.Setenv("TEST_BAD", "comments")
 	r, err = Fetch(t.Context(), q)
 	if err != nil || len(r.Warnings) != 1 || r.Items[0].Body != "Details" {

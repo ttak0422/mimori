@@ -24,13 +24,20 @@ type service struct {
 
 func (s service) read(ctx context.Context, path string, params url.Values, payload, out any) error {
 	method := http.MethodGet
+	if payload != nil {
+		method = http.MethodPost
+	}
+	return s.exchange(ctx, method, path, params, payload, out, http.StatusOK)
+}
+func (s service) exchange(ctx context.Context, method, path string, params url.Values, payload, out any, status int) error {
+
 	var body io.Reader
 	if payload != nil {
 		b, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
-		method, body = http.MethodPost, bytes.NewReader(b)
+		body = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, s.origin+path, body)
 	if err != nil {
@@ -55,11 +62,14 @@ func (s service) read(ctx context.Context, path string, params url.Values, paylo
 		return fmt.Errorf("cannot connect to %s", req.URL.Host)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != status {
 		if resp.StatusCode == 429 {
 			return errors.New("rate limited; wait before refreshing")
 		}
 		return fmt.Errorf("%s: HTTP %d %s", req.URL.Host, resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
+	if status == http.StatusNoContent {
+		return nil
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil || len(b) > maxResponse || json.Unmarshal(b, out) != nil {
@@ -98,25 +108,33 @@ func cloud(ctx context.Context, q Query) (Result, error) {
 		}
 		return bitbucket(ctx, q, s)
 	default:
-		site := strings.TrimSuffix(os.Getenv("MIMORI_ATLASSIAN_SITE"), "/")
-		s := service{origin: site, user: os.Getenv("MIMORI_ATLASSIAN_EMAIL"), token: os.Getenv("MIMORI_ATLASSIAN_TOKEN")}
-		if !sitePattern.MatchString(site) || s.user == "" || s.token == "" {
-			return Result{}, errors.New("set MIMORI_ATLASSIAN_SITE (https://<site>.atlassian.net), MIMORI_ATLASSIAN_EMAIL and MIMORI_ATLASSIAN_TOKEN")
-		}
-		if id := os.Getenv("MIMORI_ATLASSIAN_CLOUD_ID"); id != "" {
-			if !cloudIDPattern.MatchString(id) {
-				return Result{}, errors.New("invalid Atlassian Cloud ID")
-			}
-			s.origin = "https://api.atlassian.com/ex/" + q.Source + "/" + id
-		}
-		if strings.HasPrefix(q.Target, "https://") && !strings.HasPrefix(q.Target, site+"/") {
-			return Result{}, errors.New("reference belongs to a different Atlassian site")
+		s, site, err := atlassianService(q.Source, q.Target)
+		if err != nil {
+			return Result{}, err
 		}
 		if q.Source == "jira" {
 			return jira(ctx, q, s, site)
 		}
 		return confluence(ctx, q, s, site)
 	}
+}
+
+func atlassianService(source, target string) (service, string, error) {
+	site := strings.TrimSuffix(os.Getenv("MIMORI_ATLASSIAN_SITE"), "/")
+	s := service{origin: site, user: os.Getenv("MIMORI_ATLASSIAN_EMAIL"), token: os.Getenv("MIMORI_ATLASSIAN_TOKEN")}
+	if !sitePattern.MatchString(site) || s.user == "" || s.token == "" {
+		return service{}, "", errors.New("set MIMORI_ATLASSIAN_SITE (https://<site>.atlassian.net), MIMORI_ATLASSIAN_EMAIL and MIMORI_ATLASSIAN_TOKEN")
+	}
+	if id := os.Getenv("MIMORI_ATLASSIAN_CLOUD_ID"); id != "" {
+		if !cloudIDPattern.MatchString(id) {
+			return service{}, "", errors.New("invalid Atlassian Cloud ID")
+		}
+		s.origin = "https://api.atlassian.com/ex/" + source + "/" + id
+	}
+	if strings.HasPrefix(target, "https://") && !strings.HasPrefix(target, site+"/") {
+		return service{}, "", errors.New("reference belongs to a different Atlassian site")
+	}
+	return s, site, nil
 }
 
 func quoted(term string) string {

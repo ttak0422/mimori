@@ -9,6 +9,12 @@ end
 local actions = {
   ["create-pr"] = "Create a draft PR",
   ["comment"] = "Post comment",
+  ["edit"] = "Edit PR title or body",
+  ["ready"] = "Mark ready for review",
+  ["update-branch"] = "Update branch from base",
+  ["rerun"] = "Rerun selected failed check",
+  ["merge"] = "Merge PR",
+  ["queue"] = "Enable auto-merge or enqueue PR",
   ["reply"] = "Reply to review comment",
   ["review"] = "Submit review with comments",
   ["request-changes"] = "Request changes",
@@ -17,7 +23,7 @@ local actions = {
   ["reopen-issue"] = "Reopen issue",
 }
 
-local function choices(item, comment)
+local function choices(item, comment, check)
   if item.source == "worktree" then
     return { "create-pr" }
   end
@@ -28,7 +34,15 @@ local function choices(item, comment)
     if comment and comment.id then
       table.insert(list, 1, "reply")
     end
-    vim.list_extend(list, { "review", "request-changes", "approve" })
+    vim.list_extend(list, { "review", "request-changes", "approve", "edit", "update-branch" })
+    if check and check.url then
+      table.insert(list, "rerun")
+    end
+    if item.state == "DRAFT" then
+      table.insert(list, "ready")
+    else
+      vim.list_extend(list, { "merge", "queue" })
+    end
   end
   return list
 end
@@ -36,10 +50,20 @@ end
 local function confirmation(req)
   local p = req.plan
   local lines = { actions[req.action] .. " as @" .. p.actor .. "?", p.target }
-  if p.branch then
+  if p.branch and p.base then
     table.insert(lines, p.branch .. " → " .. p.base)
   end
   table.insert(lines, p.version)
+  if p.base_version then
+    table.insert(lines, "Base " .. p.base_version)
+  end
+  if req.job then
+    table.insert(lines, req.job)
+    table.insert(lines, req.reason)
+  end
+  if req.method then
+    table.insert(lines, req.method)
+  end
   if req.reply_to then
     table.insert(lines, "Reply to comment " .. req.reply_to)
   end
@@ -52,7 +76,7 @@ local function confirmation(req)
   return vim.fn.confirm(table.concat(lines, "\n"), "&Publish\n&Cancel", 2) == 1
 end
 
-function M.start(v, comment, current, finish)
+function M.start(v, comment, current, finish, check)
   local item = v.page.item
   local branch = item.source == "worktree"
   local cwd = branch and item.target or v.host.cwd
@@ -83,7 +107,7 @@ function M.start(v, comment, current, finish)
     then
       return warn("The selected item changed. Refresh before publishing.")
     end
-    vim.ui.select(choices(item, comment), {
+    vim.ui.select(choices(item, comment, check), {
       prompt = "GitHub · @" .. plan.actor .. " · " .. plan.target,
       format_item = function(a)
         return actions[a]
@@ -98,15 +122,50 @@ function M.start(v, comment, current, finish)
           return
         end
         v.writing = true
-        client.run({ "github", "publish", "--confirm" }, cwd, function(result, failure)
-          v.writing = nil
-          finish(failure)
-          if failure then
-            -- There is no retry button. Inspect the remote state first.
-            return warn(failure .. ". Check " .. plan.target .. " before retrying.")
+        client.run(
+          { "github", "publish", "--confirm", "--state-dir", require("mimori.profiles").root },
+          cwd,
+          function(result, failure)
+            v.writing = nil
+            finish(failure)
+            if failure then
+              -- There is no retry button. Inspect the remote state first.
+              return warn(failure .. ". Check " .. plan.target .. " before retrying.")
+            end
+            vim.notify("Mimori: " .. result.url)
+          end,
+          vim.json.encode(req)
+        )
+      end
+      if action == "rerun" and check and check.url then
+        req.job = check.url
+        return vim.ui.input({ prompt = "Reason for rerun: " }, function(s)
+          if s and vim.trim(s) ~= "" then
+            req.reason = s
+            submit()
           end
-          vim.notify("Mimori: " .. result.url)
-        end, vim.json.encode(req))
+        end)
+      elseif action == "merge" or action == "queue" then
+        return vim.ui.select({ "squash", "merge", "rebase" }, { prompt = actions[action] }, function(method)
+          if method then
+            req.method = method
+            submit()
+          end
+        end)
+      elseif action == "edit" then
+        return vim.ui.select({ "Title", "Body" }, { prompt = "Replace field" }, function(field)
+          if not field or not current() then
+            return
+          end
+          vim.ui.input({ prompt = "New " .. field .. ": " }, function(s)
+            if s and vim.trim(s) ~= "" then
+              req[field:lower()] = s
+              submit()
+            end
+          end)
+        end)
+      elseif action == "ready" or action == "update-branch" then
+        return submit()
       end
       if action == "close-issue" or action == "reopen-issue" or action == "approve" then
         return submit()

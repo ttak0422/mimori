@@ -9,6 +9,7 @@ M.labels = {
   track = "Track",
   confluence = "Confluence",
   worktree = "Worktree",
+  delegation = "Delegation",
 }
 
 function M.clean(s)
@@ -30,7 +31,7 @@ local failed =
   { FAILURE = true, ERROR = true, CANCELLED = true, TIMED_OUT = true, ACTION_REQUIRED = true, STARTUP_FAILURE = true }
 local passed = { SUCCESS = true, SKIPPED = true, NEUTRAL = true }
 
-function M.checks(item)
+function M.checks(item, compact)
   local n, bad, pending = 0, 0, 0
   for _, check in ipairs(item.checks or {}) do
     n = n + 1
@@ -44,10 +45,19 @@ function M.checks(item)
     return
   end
   if bad > 0 then
+    if compact then
+      return ("CI %d failed"):format(bad), "MimoriError"
+    end
     return ("CI  %d of %d failed"):format(bad, n), "MimoriError"
   end
   if pending > 0 then
+    if compact then
+      return ("CI %d pending"):format(pending), "MimoriWaiting"
+    end
     return ("CI  %d of %d pending"):format(pending, n), "MimoriWaiting"
+  end
+  if compact then
+    return ("CI %d/%d"):format(n, n), "MimoriDone"
   end
   return ("CI  %d complete"):format(n), "MimoriDone"
 end
@@ -101,14 +111,15 @@ function M.draw(v)
     option("Track", "track", { prompt = true })
     option("Confluence", "confluence", { prompt = true })
   elseif page.kind == "work" then
-    section("Work")
+    section(page.session and "Linked work  ·  " .. page.session.profile .. "  ·  " .. page.session.id or "Work")
     if page.result and #page.result.items == 0 then
-      line("No work yet", "MimoriMuted")
+      line(page.session and "No unfinished work linked" or "No work yet", "MimoriMuted")
     end
     for _, w in ipairs(page.result and page.result.items or {}) do
       line("")
       line(w.project .. "  ·  " .. w.title, "MimoriRole", { work = w })
       line("  " .. w.status .. "  ·  " .. w.id, "MimoriMuted", { work = w })
+      require("mimori.verification").lines(w, line)
       for _, link in ipairs(w.sessions or {}) do
         line("  " .. link.provider .. "  " .. link.id, "MimoriMuted", {
           work = w,
@@ -120,6 +131,9 @@ function M.draw(v)
         line("    " .. identify(ref), "MimoriMuted", { ref = ref, work = w })
       end
     end
+  elseif page.kind == "evidence" then
+    section("Verification history  ·  " .. page.task.title)
+    require("mimori.verification").history(page, line)
   elseif page.kind == "log" then
     section(page.check.name .. " · " .. page.check.status)
     line(page.check.url, "MimoriMuted")
@@ -130,7 +144,9 @@ function M.draw(v)
     for _, warning in ipairs(page.result.warnings or {}) do
       line(warning, "MimoriWaiting")
     end
-    if item then
+    if page.query.graph then
+      require("mimori.context.graph").draw(page.result, line)
+    elseif item then
       section(M.label(item))
       line(identify(item), "MimoriMuted")
       if item.state then

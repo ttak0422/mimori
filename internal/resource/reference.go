@@ -25,8 +25,9 @@ func (r Reference) Same(other Reference) bool {
 }
 
 var (
-	repoPath    = regexp.MustCompile("^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$")
-	remotePaths = map[string]*regexp.Regexp{
+	delegationPath = regexp.MustCompile("^(codex|claude-code)/[a-f0-9]{32}/[a-f0-9]{32}$")
+	repoPath       = regexp.MustCompile("^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$")
+	remotePaths    = map[string]*regexp.Regexp{
 		"github-pr":    regexp.MustCompile("^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/pull/[1-9][0-9]*$"),
 		"github-issue": regexp.MustCompile("^/[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+/issues/[1-9][0-9]*$"),
 		"linear":       regexp.MustCompile("^/[^/]+/issue/[a-zA-Z0-9_-]+(-[0-9]+)(/[^/]+)?$"),
@@ -45,6 +46,10 @@ func (r Reference) Validate() error {
 		return errors.New("invalid reference fields")
 	}
 	switch r.Source {
+	case "delegation":
+		if !delegationPath.MatchString(r.Target) {
+			return errors.New("expected provider/parent-thread/task for delegation")
+		}
 	case "track":
 		n, err := strconv.ParseInt(r.Target, 10, 64)
 		if err != nil || n < 1 || strconv.FormatInt(n, 10) != r.Target || !absolute(r.Vault) {

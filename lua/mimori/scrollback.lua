@@ -1,6 +1,7 @@
 -- Keep history out of the editable buffer, its undo tree and the outgoing
 -- prompt. A single panel needs only one page of virtual lines at a time.
 local api, fn = vim.api, vim.fn
+local paint = require("mimori.markdown")
 local M = {}
 local ns = api.nvim_create_namespace("mimori-scrollback")
 
@@ -75,31 +76,33 @@ end
 
 -- Virtual lines truncate on Neovim 0.12. Page in screen rows, including
 -- wrapped code and wide characters, independently of the draft cursor.
-local function wrap(lines, marks, width)
-  local rows = {}
-  for i, line in ipairs(lines) do
-    local hl = marks[i] or "Normal"
+local function wrap(lines, width, rows, unchanged)
+  -- Streaming usually changes only the final line. Keep wrapped rows
+  -- before it and their source offsets, including across draft edits.
+  while #rows > 0 and rows[#rows].line >= unchanged do
+    rows[#rows] = nil
+  end
+  for i = unchanged + 1, #lines do
+    local line, start = lines[i], 1
     if fn.strdisplaywidth(line) > width then
-      local start, at, col = 1, 1, 0
+      local at, col = 1, 0
       for _, char in ipairs(fn.split(line, [[\zs]])) do
         local cells = fn.strdisplaywidth(char, col)
         if col > 0 and col + cells > width then
-          rows[#rows + 1] = { { line:sub(start, at - 1), hl } }
+          rows[#rows + 1] = { text = line:sub(start, at - 1), line = i - 1, offset = start - 1 }
           start, col = at, 0
           cells = fn.strdisplaywidth(char)
         end
         at, col = at + #char, col + cells
       end
-      line = line:sub(start)
     end
-    rows[#rows + 1] = { { line, hl } }
+    rows[#rows + 1] = { text = line:sub(start), line = i - 1, offset = start - 1 }
   end
-  return rows
 end
 
 function M.new(host, group)
-  local history = {}
-  local buf, lines, marks, label, rows, width, last, capacity
+  local history, rows, cache = {}, {}, {}
+  local buf, source, lines, marks, label, width, last, capacity, unchanged
 
   function history.draw(direction)
     local win = host.win()
@@ -109,12 +112,12 @@ function M.new(host, group)
     local columns, height, input = measure(win)
     -- Leave a couple of lines for typing before the divider starts moving.
     local count = math.max(0, height - math.max(input, math.min(3, math.floor(height / 4))) - 1)
-    if not direction and rows and columns == width and capacity == count then
+    if not direction and not unchanged and columns == width and capacity == count then
       return
     end
-    if not rows or columns ~= width then
-      rows = wrap(lines, marks, columns)
-      width = columns
+    if unchanged or columns ~= width then
+      wrap(lines, columns, rows, columns == width and unchanged or 0)
+      width, unchanged = columns, nil
     end
     capacity = count
     if direction then
@@ -127,9 +130,12 @@ function M.new(host, group)
     local page = {}
     if count > 0 then
       local stop = last or #rows
-      for i = math.max(1, stop - count + 1), stop do
-        page[#page + 1] = rows[i]
+      local first = math.max(1, stop - count + 1)
+      for i = first, stop do
+        local row = rows[i]
+        page[#page + 1] = { { row.text, marks[row.line + 1] or "Normal" } }
       end
+      paint(source, rows, first, stop, marks, page, cache)
       while #page < count do
         page[#page + 1] = { { "" } }
       end
@@ -138,11 +144,20 @@ function M.new(host, group)
     above(win, buf, page)
   end
 
-  function history.show(target, text, highlights, kind)
-    if buf ~= target then
+  function history.show(target, text, highlights, kind, chat)
+    local prefix = 0
+    if buf == target and source == chat then
+      while prefix < #text and lines[prefix + 1] == text[prefix + 1] do
+        prefix = prefix + 1
+      end
+    else
       last = nil
     end
-    buf, lines, marks, label, rows = target, text, highlights, kind, nil
+    unchanged = math.min(prefix, unchanged or prefix)
+    if cache.first and unchanged <= cache.first + 1 then
+      cache = {}
+    end
+    buf, lines, marks, label, source = target, text, highlights, kind, chat
     history.draw()
   end
 

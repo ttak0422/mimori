@@ -5,6 +5,11 @@ tab, send a message, switch tabs and come back to a pending approval or
 question. A detached daemon keeps work running when the editor closes.
 Komado can optionally display thread status.
 
+Open `:MimoriDashboard` to see which conversations and workflows need you.
+The [orchestration guide](docs/orchestration.md) covers delegation, the CLI,
+automation and remote work. The [acceptance matrix](docs/acceptance.md)
+links each requirement to a test and records what remains unverified.
+
 Upgrading from v1 replaces the collector commands (`mimori ingest`, `daemon`,
 `ensure` and `query`) with `mimori-goda`. Keep existing hooks on the previous
 revision until their clients have migrated. Use a separate private state
@@ -45,8 +50,65 @@ the saved choice unchanged.
 
 Mimori reads the local selection from `default-profile` in the state directory
 for each new draft. Use `:MimoriProfile` or press `H` in a new draft to
-change it. Existing conversations always use their original harness.
-Opening the thread list or sidebar never chooses a harness.
+change it. Existing conversations keep their own selection. An explicit
+`thread configure` can replace the native session and change providers.
+Opening the thread list, board or sidebar never chooses a harness.
+
+### See which sessions need you
+
+Run `:MimoriDashboard` (also `:MimoriBoard`) or press `B` in the list or a conversation.
+The dashboard uses a Neovim scratch buffer, extmarks and a window-local winbar.
+Press `gW` to cycle through activity, sessions and both. Activity includes
+workflow runs, schedules, PR watches, remote tasks and transfers. On a
+workflow approval, Enter opens the choices and asks for a reason.
+Move by session with `j` / `k` or the arrow keys, or jump between groups
+with `[` / `]`. Press Enter to visit the selected conversation. Press `B`
+there to return to it on the board. A refresh follows the profile and
+thread ID even if the row moves to a different group.
+
+| Group | What to do |
+| --- | --- |
+| Needs you | Open the conversation for a question, approval, failed run or uncertain review. Answer with `y` in the conversation. |
+| Done · unseen | Read the latest completed reply. Press `m` to mark that result read. The PR can still have failing checks. |
+| Waiting | Inspect the parent with `gC`, visit a reviewer with `R` or check the reason from `mimori work block`. |
+| Working | Inspect running or stopping turns. The shell count includes hidden local shells opened by this editor. |
+| Idle | Revisit the remaining sessions. Archived sessions are available in `:MimoriAll`. |
+| Offline | Check `:MimoriStatus` and retry with `r`. The board retains the last known rows separately. |
+
+The header summarizes sessions. The age at right is time since the last
+recorded turn update. Narrow panels put the title and references on
+continuation lines. Use `?` for keys and `B` or Backspace for the flat list.
+Press `gC` on a parent for the full tree, including children with pending
+questions. Use `gJ` for background processes and native provider tasks.
+A pending result delivery and an unread completion have separate counters.
+
+Use `:MimoriDashboard!` to mount the component in the current window.
+A host can supply its own window after setup.
+
+```lua
+local board = require("mimori").dashboard.mount(vim.api.nvim_get_current_win())
+board.refresh()
+-- When the host closes this component
+board.unmount()
+```
+
+Mounting the same window again returns its existing handle. Unmount restores
+the previous buffer, view and window options if the component still owns
+the window. A window with `winfixbuf` must first allow buffer changes.
+`require("mimori").dashboard.open()` uses the configured Mimori layout.
+
+To show a PR or ticket, press `C` from a saved session, then `L` to link
+the session to a Work record. Open the PR or ticket and use `l` to attach
+it to the same record. The board reads unfinished Work locally. Use `o`
+to open a link, `c` to fetch the selected PR's checks, or `gP` for its
+[branch relationships](docs/context.md#follow-a-pr-stack). Opening the
+board makes no requests to GitHub or other issue trackers.
+
+Press `W` for the selected session's unfinished Work. For example, a
+completed reply can still show `Work 0/1 · 1 failed`. The count compares
+passing [acceptance checks](docs/context.md#verify-a-work-task) with all
+required checks across linked Work. A repeat counts a currently failing
+check with at least two recorded failures under the same condition.
 
 ### From a question to a reviewed change
 
@@ -86,6 +148,19 @@ to open the working file, Backspace for the file list, `r` to refresh and
 `q` to return. Previews are limited to 512 KiB. File suggestions use Git
 or fall back to ripgrep outside a repository. Set `completion = false`
 to disable automatic menus and keep explicit commands.
+
+### Draft an audit
+
+Type `/audit slow dashboard startup` in a draft and press Enter. Choose
+a topic, edit the request and send it when ready. Cancelling keeps the
+original command and scope. The menu covers history and retention, CPU and
+memory, tool delays, slow user actions, repeated failures, redundant code,
+cost, PR and issue triage, test quality and the CI critical path.
+
+Choosing a topic inserts text locally. It never collects logs, changes
+retention or launches an agent. The request asks for a read-only assessment
+with evidence, impact and risk. Permissions still come from the chosen
+harness and mode. Use `/plan` for the harness's planning controls.
 
 ### Dictating a prompt
 
@@ -142,13 +217,53 @@ the end of a turn pauses automatic queue processing.
 
 Each thread holds up to eight follow-ups in the running daemon. They run
 one at a time after successful completion, with their selected model,
-effort and mode. Press `Q` to edit or remove a queued prompt. Editing takes
-it out of the queue and returns it to an empty draft. Stopping, failure
-and disconnection pause the queue. Choose **Resume queue** to continue.
-Pending text stays in memory and is lost when the daemon exits. A queue
-keeps the idle daemon alive even after the editor closes.
+effort and mode. Press `Q` to edit, reorder, steer or remove a pending
+message. Ctrl-S saves an edit in place with its settings and attachments.
+A change in another editor invalidates the old selection. Stopping,
+failure and disconnection pause the queue. Choose **Resume queue** to
+continue. The daemon keeps pending text in memory by default. CLI callers
+can retain a queued input until an explicit expiry time. Review retained
+messages before resuming them after a restart.
 
-Subagent views and a persistent Git and pull request sidebar are deferred.
+### Asking another agent for a review
+
+Start a new main conversation with `:MimoriNew` and ask, for example,
+“Have a separate reviewer inspect the current diff for a regression.
+Verify the finding and explain it to me.” Send the prompt as usual.
+Mimori supplies the instructions and tools automatically. The model
+decides whether to call them. A delegated review and the parent's
+continuation can incur additional model charges. Set `reviews = false` in
+`setup` to disable these tools for new threads. Older conversations keep
+their original capabilities.
+
+A parent can ask for several reviews or delegate implementation, research,
+design, testing or general work. Specify the role, provider and whether each
+worker needs its own Git worktree in your request. Use `gC` to visit a child
+or sibling. To review unpublished changes from two workers, ask the parent
+to give the reviewer both completed task IDs.
+
+A simple review inherits the harness, model, effort, mode and working directory.
+It starts with the task the parent wrote. Mimori does not copy the parent's
+conversation, queued messages or drafts. The reviewer can list directories,
+read text, inspect Git changes and ask you a question. It sees the current
+checkout, including other people's edits. It cannot edit files, run shell
+commands or delegate further through Mimori.
+
+* Press `R` or run `:MimoriReview` on the parent to open its latest
+  **↳ Review**. Use the same action on a reviewer to return to the parent.
+* When **Reviewer asks** appears, open the reviewer and press `y` to answer
+  or `d` to decline. You can close the editor and answer from another one
+  using the same state directory.
+* Press `x` on the reviewer to cancel just that review. Stopping an active
+  parent also stops its running reviewer. If the parent already finished,
+  `x` on the parent offers to stop the outstanding review.
+
+The parent can collect a report during its turn. Otherwise Mimori batches
+ready reports for the same parent run and continues it before queued
+follow-ups. Reports that arrive during delivery join a later batch.
+Opening the review or marking it read leaves delivery unchanged. A stopped
+parent, a replaced working directory or an uncertain delivery prevents
+automatic continuation. Check the review before submitting a new request.
 
 ### Harnesses
 
@@ -252,7 +367,7 @@ Press `q` in the conversation or list to return to the original editing tab.
 Use `:MimoriNew` or press `n` in the list or a conversation to start a
 thread. The first prompt opens in the middle of the session window.
 As you write, it grows downwards and uses the space above when needed.
-Only the text you enter is sent.
+Mimori keeps the draft separate from its application instructions and task data.
 
 Use `:MimoriToggle` to switch between the editor and its existing session.
 The first press opens the thread list. Switching back keeps the conversation,
@@ -278,12 +393,34 @@ New output follows the latest page until you scroll back. Only the draft is
 editable and sent. Press Esc then `q` to read or select text in the full
 conversation, then `i` to resume the draft.
 
+Codex and Claude Code receive a short instruction to use Markdown and
+language tags on code examples unless you request a different format.
+The chat and the history above a panel draft use Neovim's Tree-sitter
+parsers, including installed parsers for embedded languages. Markdown
+punctuation stays visible. The draft shows plain text if a parser is
+unavailable or the page needs more than 32 KiB of Markdown context.
+HTML in a message is displayed as source and never opened automatically.
+
+Select lines and press `gM` to read that selection, or use `gA` for a complete
+assistant answer. The disposable Markdown split leaves the chat and draft
+intact. Press `q` to return. If Nagi is available, the reader can render
+tables and Mermaid. Image references keep the reader in source mode.
+Use `gL` to choose an older run. On the Darwin Nix build, `gF` opens an
+explicitly selected figure from the assistant in an isolated viewer.
+Dashboard rendering always stays inside Neovim.
+
 `:MimoriToggle` hides or restores the current view. Press `q` in a branch
 to return to its parent. The main editing windows keep their files.
 
 | Command | Action |
 | --- | --- |
 | `:Mimori`, `:MimoriAll` | Open the list of active and recent threads, or include archived threads. |
+| `:MimoriDashboard[!]`, `:MimoriBoard` | Group sessions and activity. The bang embeds the dashboard in the current window. |
+| `:MimoriAgents`, `:MimoriJobs` | Browse related agents (`gC`) or background tasks (`gJ`). |
+| `:MimoriRuns`, `:MimoriOrganize` | Inspect runs and changes (`gL`) or manage visibility, names and groups (`gO`). |
+| `:MimoriAnswer`, `:'<,'>MimoriMarkdown`, `:MimoriFigures` | Open a final answer, selected lines or an attached figure. |
+| `:MimoriGoal`, `:MimoriRemote`, `:MimoriTransfer` | Control a goal (`gT`), delegate remotely (`gR`) or transfer a conversation (`gX`). |
+| `:MimoriPRGraph <URL>` | Explore the GitHub PRs stacked above or below this PR. |
 | `:MimoriWork [project]` | View work recorded by the CLI across threads, optionally filtered by project. |
 | `:MimoriContext [source] [target]` | Browse worktrees, pull requests, issues and knowledge. Press `C` in a conversation or draft to keep it as the destination. |
 | `:MimoriPR [number or URL]`, `:MimoriIssue [number or URL]` | Inspect the current GitHub PR or list issues. Supply a number or URL to go directly to one. |
@@ -298,21 +435,24 @@ to return to its parent. The main editing windows keep their files.
 | `:MimoriMode [plan\|default]` | Set the mode for the next send, or toggle it with `P`. |
 | `:MimoriQueue`, `:MimoriDiff`, `:MimoriTerminal` | Manage follow-ups, review the current checkout or open a shell in the session directory. |
 | `:MimoriSteer` | Send the current reply to the running turn. In the conversation, send the first queued message to that turn. |
+| `:MimoriReview` | Switch between a parent and its latest reviewer. |
 | `:MimoriStop` | Confirm interruption of the selected turn. |
 | `:MimoriStatus`, `:MimoriRefresh` | Check the selected profile and connection errors, or refresh the views. |
 
 | Buffer | Keys |
 | --- | --- |
 | Thread list | Enter opens a thread. `A` toggles archived rows. |
+| Board | `j` / `k` or arrows select, `[` / `]` jump groups, Enter opens, `T` opens the local shell, `o` follows a link, `c` checks a GitHub PR and `gP` shows the stack. |
+| Linked Work | Press `W` in a conversation, list or board. In Work, `gV` manages a task's checks and `gH` opens their history. Use `a` to draft a request from one record, or `gV` in history to compare two failures. |
 | Conversation | `i` opens a reply, Backspace returns to the list. `y` confirms one approval or answers a question. `d` explicitly declines. Cancel a question picker to leave it pending. |
-| List and conversation | `M` picks a reply model, `n` starts a draft, `x` stops, `p` pins, `a` archives or restores, `m` marks the current result read, `r` refreshes, `q` hides. |
+| List, board and conversation | `B` switches to or from the board, `M` picks a reply model, `n` starts a draft, `R` switches between a parent and its reviewer, `x` stops, `p` pins, `a` archives or restores, `m` marks the current result read, `r` refreshes, `q` hides. |
 | Draft | Type `/model` then Enter to choose a model and effort. Ctrl-S sends in insert or normal mode. In normal mode Enter also sends, `H` selects a harness for a new thread, `M` selects a model and `q` hides the draft. Use `:bwipeout!` to discard it. |
 
 Drafts remain in this editor, one per reply target and one new draft per
 editing tab. An editing tab and its Mimori tab share the same new draft.
 A thread that is already open in another tab takes you back to that tab.
 To follow up on code, leave the conversation open and switch back to the
-editing tab that opened it (for example, with `gT`). In split mode, keep one
+editing tab that opened it (for example, with `:tabprevious`). In split mode, keep one
 conversation visible alongside the file. Select lines in the file and run
 `:'<,'>MimoriSend Review this change`. The draft shows the target, relative
 path, line numbers and selected text. Nothing is sent until you submit.
@@ -330,8 +470,13 @@ To open beside your code, change `split` from `tab` to `below`, `above`,
 `keys = { submit = "<C-g>", stop = false }`. The other action names are
 `send` (normal Enter), `profile`, `model`, `close`, `refresh`, `new`, `pin`, `archive`,
 `read`, `open`, `toggle_archived`, `reply`, `list`, `allow`, `deny`, `commands`,
-`mode`, `implement`, `queue`, `steer`, `diff`, `terminal`, `quote`, `changes_add`,
+`mode`, `implement`, `queue`, `steer`, `review`, `diff`, `terminal`, `quote`, `changes_add`,
 `changes_prev`, `changes_next`, `voice`, `history_up` and `history_down`.
+The board uses `board`, `board_next`, `board_prev`, `board_down`, `board_up`,
+`board_next_group`, `board_prev_group`, `board_help`, `board_link`,
+`board_checks` and `pr_graph`. The context browser also uses `pr_graph`.
+Use `linked_work` for `W` on a session and `work_verify`, `work_history`
+and `context_add` for `gV`, `gH` and `a` in the Work context.
 Set `keys.slash_btw = false` to disable insert-mode Enter for `/btw`.
 Setting `keys.slash_model = false` keeps insert-mode Enter unmapped unless
 you explicitly enable `keys.slash_btw`. The send key still recognizes both
@@ -339,6 +484,8 @@ commands on the current line.
 The default highlight links are `MimoriRunning`, `MimoriWaiting`, `MimoriDone`,
 `MimoriError`, `MimoriMuted` and `MimoriRole`. Restart Neovim to change the
 configured state directory or bindings.
+Board highlight groups use the `MimoriBoard` prefix with `Needs`, `Done`,
+`Waiting`, `Working`, `Idle`, `Title`, `Link` and `Rule`.
 
 ## Bringing context into a thread
 
@@ -381,6 +528,11 @@ History is chronological. For a safe retry, supply a unique `--token` on
 the first write and repeat the same command with that token. An identical
 retry returns the latest summary. Reusing the token for another change fails.
 
+For a task that needs evidence, `work expect` defines an observable
+condition or numeric threshold. `work verify` records the outcome. Only
+that task requires a passing result before `work done`. See the
+[verification walkthrough](docs/context.md#verify-a-work-task) for examples.
+
 In Neovim, run `:MimoriWork editor` for the example above or `:MimoriWork`
 for all projects. The view shows up to 20 items with their tasks, session
 links and five latest activities. Blocked work comes first, followed by
@@ -419,7 +571,12 @@ highlight, unread and pin markers, and title. Thread
 summaries expose the requested `model` and `effort`, the last reported `actual_model`
 (empty when unknown), status, unread and pinned flags, working directory, title,
 counts of pending questions and approvals, `plan`, `can_steer`, the `queued` count and whether the session is resumable.
-A BTW thread includes its parent's `ref` as `parent`. Prompt bodies, provider session
+Both side chats and reviewers include their parent's `ref` as `parent`.
+`reviewer` identifies the read-only child. `review_child` links the parent
+to its latest review. `review_state` and `review_delivery` separate progress
+from return of the result. A compact panel can use `active_children`,
+`pending_children`, `unknown_children`, `unread_reports`, `background`,
+`waiting_jobs`, `needs_input`, `goal_state` and `retry_at`. Prompt bodies, provider session
 IDs and approval payloads stay out of this API. The title is saved even when
 history is off. Use `/name` before sending to keep the first 72 characters of
 a sensitive prompt out of the title.
@@ -427,8 +584,8 @@ a sensitive prompt out of the title.
 The subscription receives a cached snapshot immediately, then updates.
 Visible views share one refresh timer (`interval = 600` milliseconds).
 Mimori notifies you of approval requests, questions, failures and
-disconnections, even for hidden active threads. Completed and stopped
-turns update their status silently. Set `notify = false` to disable these
+disconnections, even for hidden active threads. The CLI can request a
+first-result notification. Set `notify = false` to disable these
 notifications and stop watching hidden work once views unsubscribe.
 
 ## State and recovery
@@ -449,6 +606,20 @@ resuming a thread, approving a request or answering a question. If the
 directory was moved aside and replaced, restore it or start a new thread.
 Older indexes acquire this identity on first resume.
 
+The first delegated review creates `orchestration.db` in the private state
+directory. It holds request fingerprints, IDs, model settings, progress
+and delivery decisions. Review tasks, reports and answers stay out of that
+database. A daemon restart never replays an uncertain launch or delivery.
+If the request was lost before launch, send it again from the parent.
+Review transcripts follow the initiating turn's history setting below.
+
+The first write to a legacy thread index creates `threads.v1.json` and
+atomically installs the versioned `threads.json`. Stop older daemons before
+upgrading. A backup may contain opted-in history. Treat both files as private.
+Work, workflow runs, access grants and publication receipts have separate
+stores. Read the [retention and recovery guide](docs/orchestration.md#retention-and-recovery)
+before enabling scheduled work or moving a conversation.
+
 The private `threads.json` includes titles, working directories, native
 session IDs, activity timestamps, results and flags. The daemon keeps a bounded
 recent transcript (up to 128 KiB per thread). By default the text disappears
@@ -465,9 +636,11 @@ and leaves its history intact.
 
 ## Verification
 
-Run `nix flake check` on a supported host. The editor tests use a temporary
-home, the packaged Goda host and a simulated Codex server across three editor
-processes. They cover approvals, questions, reconnection, pinning, archiving,
+Run `nix flake check` on a supported host. The pinned Neovim is 0.13.0.
+The editor tests use a temporary
+home, the packaged Goda host and simulated Codex servers across editor
+processes. They cover review delegation, questions across editor restarts,
+single delivery, approvals, reconnection, pinning, archiving,
 history, process reuse, resume, interruption, steering, branching, Plan mode, queued
 follow-ups and work updates from the CLI. Separate tests use interactive
 completion, temporary Git repositories and a local shell for review and quoting.
@@ -476,3 +649,9 @@ and send guards without accessing a microphone.
 Run `go test -race ./...` for the CLI, storage and daemon.
 The [Codex and Claude Code tests](providers/README.md#verification) use
 local fixtures and require no paid model requests.
+
+After building, `python3 tests/bench_work_board.py ./result-mimori/bin/mimori`
+creates 100 linked sessions with 800 acceptance checks in a temporary
+database. It checks the counts and times 25 identical board reads after
+one warm-up. Times include process startup and JSON output. The editor
+render and fixture setup are outside the measurement.

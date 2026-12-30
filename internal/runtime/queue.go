@@ -3,22 +3,27 @@ package runtime
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/ttak0422/mimori/v2/internal/turn"
 )
 
 const queueLimit = 8
 
-// QueuedPrompt is held only in memory, even if the sender opts in to history.
+// Queue retention requires a separate, explicit expiry.
 // The history preference travels with the message until its own turn starts.
 type QueuedPrompt struct {
+	RunID                     string `json:",omitempty"`
+	Unconfirmed               bool   `json:",omitempty"`
 	ID, Prompt, Model, Effort string
+	Payload                   string `json:",omitempty"`
 	Plan                      bool
-	history                   bool
+	History                   bool  `json:",omitempty"`
+	Expires                   int64 `json:",omitempty"`
 }
 
 func (p QueuedPrompt) request(provider string) Request {
-	q := Request{Provider: provider, Prompt: p.Prompt, History: p.history}
+	q := Request{Provider: provider, Prompt: p.Prompt + p.Payload, History: p.History}
 	if provider == "codex" || provider == "claude-code" {
 		q.Model, q.Effort, q.Plan = &p.Model, &p.Effort, &p.Plan
 	}
@@ -42,7 +47,7 @@ func (s *session) enqueue(q Request) error {
 	if err != nil {
 		return err
 	}
-	item := QueuedPrompt{ID: uid(), Prompt: q.Prompt, Model: next.Model, Effort: next.Effort, Plan: next.Plan, history: q.History}
+	item := QueuedPrompt{ID: uid(), RunID: uid(), Prompt: q.Prompt, Model: next.Model, Effort: next.Effort, Plan: next.Plan, History: q.History, Expires: q.Expires}
 	for _, p := range s.queue {
 		if p.Prompt == item.Prompt && p.Model == item.Model && p.Effort == item.Effort && p.Plan == item.Plan {
 			return errors.New("message already queued")
@@ -70,10 +75,30 @@ func (s *session) removeQueued(id string) (*QueuedPrompt, error) {
 	return nil, errors.New("queue has changed")
 }
 
+func (m *manager) resumeQueue(s *session, q Request) error {
+	if len(s.queue) == 0 || s.queue[0].ID != q.Decision || q.Expected != "" && q.Expected != digest(s.queue[0]) {
+		return errors.New("queue has changed")
+	}
+	return m.startNext(s)
+}
+
 // The manager lock keeps a cancellation or a second resume from racing
 // dispatch. Leave the message untouched if it could not be started.
 func (m *manager) startNext(s *session) error {
-	if err := m.start(s, s.queue[0].request(m.provider), ""); err != nil {
+	item := s.queue[0]
+	if item.Unconfirmed {
+		return errors.New("delivery ambiguous, inspect the conversation and remove this item before retrying")
+	}
+	if item.Expires != 0 && item.Expires <= time.Now().UnixMilli() {
+		return errors.New("queued message expired; enter again")
+	}
+	s.promoting = item.ID
+	defer func() { s.promoting = "" }()
+	q := item.request(s.driver(m.provider))
+	q.Origin = "queue"
+	q.reservedRun = item.RunID
+	q.ResumeUntil = item.Expires
+	if err := m.start(s, q, ""); err != nil {
 		return err
 	}
 	s.queue = slices.Delete(s.queue, 0, 1)

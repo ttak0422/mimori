@@ -21,6 +21,8 @@ type codexPool struct {
 }
 
 type codexServer struct {
+	observed map[string]*observedChild
+	early    map[string]earlyChild
 	*codexPool
 	dir, cwdID string
 	proc       *cx.Process
@@ -130,6 +132,7 @@ func (s *codexServer) removeLocked() {
 }
 
 func (s *codexServer) listen() {
+	defer s.loseChildren()
 	defer func() {
 		s.Lock()
 		s.removeLocked()
@@ -200,6 +203,9 @@ func (s *codexServer) listen() {
 				delete(s.loaded, target.ThreadID)
 			}
 			s.Unlock()
+			if c == nil && f.ID == nil {
+				s.childFrame(target.ThreadID, f)
+			}
 		}
 		if c != nil {
 			select {
@@ -221,6 +227,9 @@ func (s *codexServer) listen() {
 func (c *codexClient) bind(local, native string, confirmed bool) (bool, error) {
 	c.Lock()
 	defer c.Unlock()
+	if c.observed[native] != nil {
+		return false, errors.New("cannot adopt a native child as an independent thread")
+	}
 	if native == "" {
 		return false, errors.New("missing Codex thread ID")
 	}

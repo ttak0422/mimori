@@ -17,6 +17,17 @@ alone. No global Claude installation or real credentials are needed.
   event stream to test denial, resume, an approved fixture write, questions,
   steering during a tool call, interruption of an open request and an HTTP 403 error.
 
+The [review probes](../../internal/runtime/review_harness_test.go) run the Go
+daemon logic with isolated CLI processes and loopback model endpoints. They
+check application instructions, a delegated file read, a question, and the
+parent's automatic continuation. They verify the next user messages on
+both a warm connection and a reopened session in normal and Plan modes.
+Each provider also delegates to the other with an explicit target. The
+probes count parent and child requests at each endpoint, verify the child's
+driver, and check the review text stays out of application instructions.
+Claude uses the SDK's bundled platform CLI
+and Mimori's in-process MCP server.
+
 These probes do not exercise live AWS, organization policy, installed skills,
-MCP servers, actual model behavior, or Codex approval requests. Never substitute
+external MCP servers, actual model behavior, or Codex approval requests. Never substitute
 production credentials. The probes do not install hooks or start a Mimori daemon.

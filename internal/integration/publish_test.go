@@ -32,7 +32,7 @@ api)
     repos/o/r/branches/feature%2Fcode) printf '{"name":"feature/code","commit":{"sha":"%s"}}' "$TEST_SHA";;
     repos/o/r/pulls/comments/56) echo '{"id":56,"pull_request_url":"https://api.github.com/repos/o/r/pulls/2","in_reply_to_id":40}';;
     repos/o/r/pulls/comments/99) echo '{"id":99,"pull_request_url":"https://api.github.com/repos/o/r/pulls/3"}';;
-    repos/o/r/actions/jobs/72) printf '{"id":72,"head_sha":"%s","conclusion":"failure"}' "$TEST_SHA";;
+    repos/o/r/actions/jobs/72) printf '{"id":72,"run_id":55,"head_sha":"%s","conclusion":"failure"}' "$TEST_SHA";;
     --method)
       test "$7" = "--input"
       test "$8" = "-"
@@ -49,6 +49,7 @@ run) echo "test failed";;
 esac
 `)
 	ctx := t.Context()
+	ledger := Ledger{Root: filepath.Join(t.TempDir(), "state")}
 	prepare := func(target string) Plan {
 		t.Helper()
 		p, err := Prepare(ctx, target)
@@ -64,7 +65,7 @@ esac
 	check := func(req Publication, prefix string, expected map[string]any) {
 		t.Helper()
 		before, _ := os.ReadFile(log)
-		_, err := Publish(ctx, req)
+		_, err := ledger.Publish(ctx, req)
 		after, _ := os.ReadFile(log)
 		if prefix == "" {
 			if err == nil || string(after) != string(before) {
@@ -105,7 +106,7 @@ esac
 	t.Setenv("TEST_SHA", headSHA)
 	t.Setenv("TEST_FAIL", "1")
 	before, _ := os.ReadFile(log)
-	if _, err := Publish(ctx, req); err == nil || !strings.Contains(err.Error(), "not confirmed") {
+	if _, err := ledger.Publish(ctx, req); err == nil || !strings.Contains(err.Error(), "not confirmed") {
 		t.Fatal(err)
 	}
 	after, _ := os.ReadFile(log)

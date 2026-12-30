@@ -1,6 +1,7 @@
 -- Each step uses a new Neovim process and the same private Mimori state.
 local env = vim.env
 local step = env.MIMORI_TEST_STEP
+local reviewing = step == "delegate" or step == "answer" or step == "restored"
 vim.opt.runtimepath:prepend(env.MIMORI_TEST_GODA)
 vim.opt.runtimepath:prepend(env.MIMORI_TEST_PLUGIN)
 local mimori = require("mimori")
@@ -8,7 +9,7 @@ local status = require("mimori.status")
 local choices, confirmations = 0, 0
 vim.ui.select = function(items, _, choose)
   choices = choices + 1
-  if step == "start" then
+  if step == "start" or step == "delegate" then
     assert(#items == 1 and items[1].provider == "codex", "only the local CLI should be offered")
     choose(items[1], 1)
   elseif step == "approve" then
@@ -29,7 +30,8 @@ vim.fn.confirm = function(message, options)
 end
 mimori.setup({
   binary = env.MIMORI_TEST_HOST,
-  history = true,
+  history = not reviewing,
+  reviews = reviewing or nil,
 })
 
 local function text()
@@ -120,12 +122,15 @@ if env.MIMORI_TEST_CLI and step == "start" then
   assert(not vim.uv.fs_stat(env.MIMORI_STATE_DIR))
   local w = work("start", "--project", "editor", "--text", "進捗", "--token", "start")
   work("add", "--id", w.id, "--text", "check the sidebar")
+  work("expect", "--id", w.id, "--text", "board latency", "--unit", "ms", "--before", "300", "--at-most", "200")
+  work("verify", "--id", w.id, "--task", "2", "--by", "fixture", "--after", "185", "--text", "100 sessions")
   work("start", "--project", "other", "--text", "filtered out")
   vim.cmd("MimoriWork editor")
   await("project work", function()
     return text():find(w.id, 1, true) and text():find("[ ] 1", 1, true)
   end)
   assert(text():find("進捗", 1, true) and not text():find("filtered out", 1, true))
+  assert(text():find("300 ms → 185 ms", 1, true) and text():find("100 sessions", 1, true), text())
   work("done", "--id", w.id, "--task", "1")
   vim.fn.feedkeys("r", "xt")
   await("updated work", function()
@@ -143,9 +148,89 @@ elseif env.MIMORI_TEST_CLI and step == "approve" then
     return result ~= nil
   end)
   assert(#result == 1 and result[1].tasks[1].done and result[1].title == "進捗", vim.inspect(result))
+  assert(result[1].checks["2"].latest.result == "pass" and not result[1].tasks[2].done)
 end
 
 local saved = env.HOME .. "/thread-id"
+if reviewing then
+  if step == "delegate" then
+    submit("MimoriNew request separate review")
+    chat("completed", "Question for you")
+    assert(thread().review_state == "waiting" and branch().reviewer)
+    assert(vim.deep_equal(thread().review_child, branch().ref))
+    assert(not text():find("private-", 1, true))
+    vim.fn.writefile({ thread().ref.id, branch().ref.id }, saved)
+    return
+  end
+  if step == "restored" then
+    -- The first entry into a restarted editor can be an embedded board.
+    -- Neither a previously open Mimori tab nor a warm CLI is required.
+    local api = vim.api
+    local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    api.nvim_buf_set_lines(buf, 0, -1, false, { "untouched", "work in progress" })
+    api.nvim_win_set_cursor(win, { 2, 3 })
+    vim.wo[win].winbar = "host"
+    vim.cmd("MimoriDashboard!")
+    await("cold dashboard", function()
+      return vim.bo.filetype == "mimori-board" and text():find("request separate review", 1, true)
+    end)
+    assert(api.nvim_get_current_win() == win and #api.nvim_list_wins() == 1 and #api.nvim_list_tabpages() == 1)
+    assert(not text():find("private-", 1, true) and not text():find("NEEDS YOU", 1, true))
+    vim.fn.feedkeys("q", "xt")
+    assert(api.nvim_get_current_buf() == buf and vim.wo[win].winbar == "host")
+    assert(vim.bo.modified and text() == "untouched\nwork in progress")
+    assert(vim.deep_equal(api.nvim_win_get_cursor(win), { 2, 3 }))
+  end
+  vim.cmd("Mimori")
+  await("review list", function()
+    return thread() and branch() and text():find("request separate review", 1, true)
+  end)
+  assert(vim.deep_equal(vim.fn.readfile(saved), { thread().ref.id, branch().ref.id }))
+  assert(not vim.inspect(status.snapshot()):find("private-", 1, true))
+  if step == "restored" then
+    assert(thread().review_delivery == "delivered" and branch().status == "completed")
+    vim.cmd("MimoriBoard")
+    assert(text():find("request separate review", 1, true) and not text():find("NEEDS YOU", 1, true))
+    assert(#require("mimori.agents").family(thread()) == 1 and not text():find("↳ Review", 1, true))
+    assert(not text():find("private-", 1, true))
+    return
+  end
+  mimori.open(thread().ref)
+  chat("completed", "Question for you")
+  vim.fn.feedkeys("B", "xt")
+  assert(vim.bo.filetype == "mimori-board" and text():find("NEEDS YOU  1", 1, true))
+  assert(thread().pending_children == 1 and thread().active_children == 1)
+  assert(not text():find("WAITING  1", 1, true) and not text():find("private-", 1, true))
+  assert(text():find("1 request", 1, true), text())
+  local select = vim.ui.select
+  vim.ui.select = function(items, _, choose)
+    assert(#items == 1 and items[1].request and items[1].ref.id == branch().ref.id)
+    choose(items[1])
+  end
+  vim.fn.feedkeys("gC", "xt")
+  vim.ui.select = select
+  await("isolated question", function()
+    return text():find("private-review-question", 1, true)
+  end)
+  assert(not text():find("BTW", 1, true) and not text():find("review accepted", 1, true))
+  assert(vim.b.mimori_parent == status.key(thread().ref))
+  vim.fn.feedkeys("y", "xt")
+  assert(vim.api.nvim_win_get_config(0).relative ~= "")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "private-answer" })
+  vim.fn.feedkeys(vim.keycode("<CR>"), "xt")
+  await("review received", function()
+    return thread().review_delivery == "delivered" and text():find("private-report", 1, true)
+  end)
+  vim.fn.feedkeys("R", "xt")
+  await("parent summary", function()
+    return vim.b.mimori_thread == status.key(thread().ref)
+      and thread().status == "completed"
+      and text():find("parent-summary", 1, true)
+  end)
+  assert(#vim.api.nvim_tabpage_list_wins(0) == 2, "the child review should remain alongside the parent")
+  assert(not text():find("private-", 1, true))
+  return
+end
 if step == "start" then
   submit("MimoriNew first", "前の名前")
   chat("waiting", "fixture-approval")
@@ -212,18 +297,19 @@ else
     assert(not vim.inspect(status.snapshot()):find("sketch"))
     local select = vim.ui.select
     vim.ui.select = function(items, _, choose)
-      assert(items[1].edit and items[1].label:find("sketch"))
+      assert(items[1].op == "queue-edit" and items[1].version and items[1].label:find("sketch"))
       choose(items[1])
     end
     vim.fn.feedkeys("Q", "xt")
     await("edit queue", function()
-      return thread().queued == 0 and vim.bo.filetype == "mimori-input"
+      return thread().queued == 1 and vim.bo.filetype == "mimori-queue"
     end)
     vim.ui.select = select
     assert(text() == "sketch" and vim.b.mimori_header:find("Plan"))
     vim.cmd.stopinsert()
     vim.fn.feedkeys(vim.keycode("A revised<Esc><CR>"), "xt")
     chat("waiting", "sketch revised")
+    assert(thread().queued == 1 and thread().approvals == 1, "editing must preserve the queue slot")
     vim.fn.feedkeys("y", "xt")
     chat("waiting", "fixture-color?")
     assert(thread().questions == 1 and thread().approvals == 0)

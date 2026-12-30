@@ -8,15 +8,23 @@ local status = require("mimori.status")
 local ui = require("mimori.ui")
 M.open, M.new, M.reply, M.profile, M.stop, M.refresh = ui.open, ui.new, ui.reply, ui.profile, ui.stop, status.refresh
 M.toggle = ui.toggle
+M.board = ui.board
+M.dashboard = { open = ui.board, mount = ui.mount_board }
 M.list_work = ui.list_work
 M.context = ui.context
 M.lookup = require("mimori.context").lookup
 M.model = ui.model
 M.rename = ui.rename
+M.review = ui.review
+M.figures = ui.figures
+M.goal = ui.goal
+M.remote, M.transfer = ui.remote, ui.transfer
+M.agents, M.jobs, M.runs, M.organize, M.answer = ui.agents, ui.jobs, ui.runs, ui.organize, ui.answer
 M.steer = ui.steer
 M.voice = ui.voice
 M.commands, M.file, M.mode, M.queue, M.diff, M.terminal = ui.commands, ui.file, ui.mode, ui.queue, ui.diff, ui.terminal
 local function highlights()
+  require("mimori.board").highlights()
   for name, link in pairs({
     Running = "DiagnosticInfo",
     Waiting = "DiagnosticWarn",
@@ -50,6 +58,7 @@ function M.setup(config)
     end
   end
   assert(type(opts.interval) == "number" and opts.interval >= 100, "mimori interval must be at least 100 ms")
+  assert(opts.reviews == nil or type(opts.reviews) == "boolean", "expected a boolean reviews option")
   local ctx = opts.context or {}
   assert(type(ctx) == "table", "expected Mimori context options")
   assert(ctx.watch_interval == nil or type(ctx.watch_interval) == "number", "expected watch_interval in milliseconds")
@@ -86,6 +95,14 @@ function M.setup(config)
     ui.open()
   end)
   command("Toggle", M.toggle)
+  command("Board", M.board)
+  command("Dashboard", function(_, c)
+    if c.bang then
+      ui.mount_board(0)
+    else
+      ui.board()
+    end
+  end, { bang = true })
   command("All", function()
     ui.open(nil, true)
   end)
@@ -114,6 +131,9 @@ function M.setup(config)
   command("PR", function(target)
     M.context({ source = "github-pr", target = target ~= "" and target or nil })
   end, { nargs = "?" })
+  command("PRGraph", function(target)
+    M.context({ source = "github-pr", target = target, graph = true })
+  end, { nargs = 1 })
   command("Issue", function(target)
     M.context({ source = "github-issue", target = target ~= "" and target or nil })
   end, { nargs = "?" })
@@ -141,6 +161,19 @@ function M.setup(config)
     end,
   })
   command("Queue", M.queue)
+  command("Review", M.review)
+  command("Figures", M.figures)
+  command("Agents", M.agents)
+  command("Runs", M.runs)
+  command("Goal", M.goal)
+  command("Remote", M.remote)
+  command("Transfer", M.transfer)
+  command("Jobs", M.jobs)
+  command("Organize", M.organize)
+  command("Answer", M.answer)
+  command("Markdown", function(_, c)
+    require("mimori.reader").selection(c.line1, c.line2)
+  end, { range = true })
   command("Steer", M.steer)
   command("Voice", function(_, c)
     M.voice(c.bang)

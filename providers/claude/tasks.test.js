@@ -1,0 +1,46 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { trackTasks } from "./tasks.js";
+
+test("background receipts, child streams and terminal events are distinct", async () => {
+  const events = [];
+  const { observe, stop } = trackTasks((event) => events.push(event));
+  const tool = (name, id) => ({type: "tool_use", name, id, input: {run_in_background: true}});
+  observe({type:"assistant",message:{content:[tool("Agent","a"),tool("Workflow","w")]}}, "r1");
+  const who = { type:"system", subtype:"task_started", task_type:"local_agent", run_id:"001", task_id:"child", tool_use_id:"a" };
+  observe(who,"r1");
+  observe({type:"user",message:{content:[{type:"tool_result",tool_use_id:"a"}]}},"r1");
+  assert.ok(events.every((x) => x.job.state === "running"));
+  assert.equal(observe({type:"assistant",parent_tool_use_id:"a",message:{model:"child-only",content:[{type:"text",text:"separate"}]}},"r2"),true);
+  assert.equal(events.at(-1).run,"r1");
+  assert.equal(events.at(-1).job.report,"separate");
+  assert.equal(observe({type:"stream_event",parent_tool_use_id:"unknown"},"r2"),true);
+  observe({...who,task_id:"workflow",tool_use_id:"w",task_type:"local_workflow"},"r1");
+  const calls = [];
+  const fixture = {stopTask: async (id) => calls.push(id)};
+  const message = {stopTask:"workflow",run:"r1",nativeRun:"001"};
+  await stop({...message,run:"r2"},fixture);
+  await stop({...message,nativeRun:"old"},fixture);
+  await stop(message,fixture);
+  assert.deepEqual(calls,["workflow"]);
+  const done = {...who,subtype:"task_notification",status:"completed",summary:"final"};
+  observe(done);
+  observe(done,"r2");
+  assert.equal(events.filter(({job}) => job.state === "completed").length,1);
+  assert.equal(events.at(-1).run,"r1");
+  assert.equal(events.at(-1).job.kind,"claude-agent");
+});
+test("out-of-order snapshots never complete a missing task", () => {
+  const events = [];
+  const {observe} = trackTasks((event) => events.push(event));
+  const task = {task_id:"m",run_id:"10",task_type:"local_monitor"};
+  observe({type:"system",subtype:"background_tasks_changed",tasks:[task]},"a");
+  observe({type:"system",subtype:"background_tasks_changed",tasks:[]},"b");
+  assert.equal(events.at(-1).job.state,"unknown");
+  const notice = {type:"system",subtype:"task_notification",status:"completed",...task};
+  observe({...notice,run_id:"09"},"b");
+  assert.equal(events.at(-1).job.state,"unknown");
+  observe(notice);
+  assert.equal(events.at(-1).job.state,"completed");
+  assert.equal(events.at(-1).run,"a");
+});

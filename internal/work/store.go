@@ -6,14 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
-	"path/filepath"
-	"syscall"
+	"strconv"
 
 	"github.com/ttak0422/mimori/v2/internal/resource"
 	"github.com/ttak0422/mimori/v2/internal/state"
-	_ "modernc.org/sqlite"
 )
 
 var ErrNotFound = errors.New("work not found")
@@ -43,53 +40,20 @@ BEGIN
         json_extract(OLD.snapshot, '$.references')) WHERE id = NEW.id;
 END;`
 
+// Pre-check clients would otherwise drop every condition when serializing
+// a snapshot, including on "done". Only protect records that opted in.
+const protectChecks = `
+CREATE TRIGGER IF NOT EXISTS require_work_checks BEFORE UPDATE OF snapshot ON works
+WHEN json_type(OLD.snapshot,'$.checks') = 'object'
+ AND json_type(NEW.snapshot,'$.checks') IS NOT 'object'
+BEGIN
+    SELECT RAISE(ABORT, 'this work requires a version of mimori with verification support');
+END;`
+
 // Only start may initialize storage. Read-only calls never create a directory,
 // file or schema, even when the editor is the first client.
 func open(dir, mode string) (*sql.DB, error) {
-	if !filepath.IsAbs(dir) {
-		return nil, errors.New("absolute state path required")
-	}
-	if mode == "rwc" {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return nil, err
-		}
-	}
-	// Editors may use different aliases for the same private state root.
-	root, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		// A broken alias is a configuration failure, not a new project.
-		// Returning an empty list would replace the editor's last good view.
-		if errors.Is(err, os.ErrNotExist) {
-			if st, statErr := os.Lstat(filepath.Clean(dir)); statErr == nil && st.Mode()&os.ModeSymlink != 0 {
-				return nil, fmt.Errorf("state directory alias has no target: %s", dir)
-			}
-		}
-		return nil, err
-	}
-	if err := state.PrivateDir(root, false); err != nil {
-		return nil, err
-	}
-	file := filepath.Join(root, "work.db")
-	if mode == "rwc" {
-		f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err == nil {
-			if err := f.Close(); err != nil {
-				return nil, err
-			}
-		} else if !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-	}
-	info, err := os.Lstat(file)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
-		return nil, fmt.Errorf("expected private file (0600): %s", file)
-	}
-	// Serialize the entire read-modify-write, including a token lookup.
-	u := url.URL{Scheme: "file", Path: file, RawQuery: "mode=" + mode + "&_pragma=busy_timeout(1500)&_txlock=immediate"}
-	return sql.Open("sqlite", u.String())
+	return state.Database(dir, "work.db", mode)
 }
 
 func snapshot(row interface{ Scan(...any) error }) (Work, error) {
@@ -115,6 +79,9 @@ func snapshot(row interface{ Scan(...any) error }) (Work, error) {
 		if err := ref.Validate(); err != nil {
 			return Work{}, fmt.Errorf("invalid stored reference: %w", err)
 		}
+	}
+	if err := w.validateChecks(); err != nil {
+		return Work{}, err
 	}
 	return w, nil
 }
@@ -184,6 +151,10 @@ func Apply(ctx context.Context, dir string, c Change, token string) (Work, error
 		if err != nil {
 			return Work{}, fmt.Errorf("work lookup: %w", err)
 		}
+		// Resolve an identical retry above before comparing the snapshot.
+		if c.IfSeq != "" && c.IfSeq != strconv.FormatInt(w.Recent[0].Sequence, 10) {
+			return Work{}, errors.New("work changed, refresh before recording verification")
+		}
 	}
 	a, err := w.apply(c)
 	if err != nil {
@@ -194,8 +165,24 @@ func Apply(ctx context.Context, dir string, c Change, token string) (Work, error
 			return Work{}, err
 		}
 	}
+	if c.Action == "expect" {
+		if _, err := tx.ExecContext(ctx, protectChecks); err != nil {
+			return Work{}, err
+		}
+	}
+	// New event kinds keep structured data in the existing activity log.
+	// Recent is a five-line summary. Never duplicate proof text there.
+	body := a.Text
+	if a.Verification != nil {
+		raw, err := json.Marshal(a.Verification)
+		if err != nil {
+			return Work{}, err
+		}
+		body = string(raw)
+		a.Verification = nil
+	}
 	result, err := tx.ExecContext(ctx, "INSERT INTO activity(work_id,kind,text,at,token,request) VALUES(?,?,?,?,?,?)",
-		w.ID, a.Kind, a.Text, a.At, key, request)
+		w.ID, a.Kind, body, a.At, key, request)
 	if err != nil {
 		return Work{}, err
 	}
@@ -222,6 +209,19 @@ func Apply(ctx context.Context, dir string, c Change, token string) (Work, error
 // List returns blocked, active, then completed work, newest changes first.
 // An empty project includes all projects and a negative limit returns all rows.
 func List(ctx context.Context, dir, project string, limit int) ([]Work, error) {
+	return list(ctx, dir, project, limit, nil)
+}
+
+// Linked is the detail view behind one board row. Match the whole session
+// key in SQL so unrelated work and evidence never reach the editor.
+func Linked(ctx context.Context, dir string, session Session) ([]Work, error) {
+	if !valid(session.Provider) || !valid(session.ID) {
+		return nil, errors.New("provider and session required")
+	}
+	return list(ctx, dir, "", -1, &session)
+}
+
+func list(ctx context.Context, dir, project string, limit int, session *Session) ([]Work, error) {
 	if project != "" && !valid(project) {
 		return nil, errors.New("invalid project")
 	}
@@ -235,7 +235,12 @@ func List(ctx context.Context, dir, project string, limit int) ([]Work, error) {
 	defer db.Close()
 	query := "SELECT id,project,seq,snapshot FROM works"
 	var args []any
-	if project != "" {
+	if session != nil {
+		query += ` WHERE json_extract(snapshot,'$.status') IN ('active','blocked') AND EXISTS (
+			SELECT 1 FROM json_each(snapshot,'$.sessions') AS s
+			WHERE json_extract(s.value,'$.provider')=? AND json_extract(s.value,'$.id')=?)`
+		args = append(args, session.Provider, session.ID)
+	} else if project != "" {
 		query += " WHERE project=?"
 		args = append(args, project)
 	}
@@ -259,7 +264,108 @@ func List(ctx context.Context, dir, project string, limit int) ([]Work, error) {
 	return out, nil
 }
 
+// BoardEntry contains only explicit associations. A thread's completion and
+// the lifetime of its work are independent.
+type BoardEntry struct {
+	Project      string               `json:"project"`
+	Sessions     []Session            `json:"sessions"`
+	References   []resource.Reference `json:"references"`
+	Blocked      string               `json:"blocked,omitempty"`
+	Verification *CheckCounts         `json:"verification,omitempty"`
+}
+
+type CheckCounts struct {
+	Total    int `json:"total"`
+	Passed   int `json:"passed"`
+	Failed   int `json:"failed"`
+	Repeated int `json:"repeated"`
+}
+
+// Board reads the current block reason, even when it has rolled out of
+// Recent. Keep tasks, reports and completed projects out of the editor.
+func Board(ctx context.Context, dir, project string) ([]BoardEntry, error) {
+	if project != "" && !valid(project) {
+		return nil, errors.New("invalid project")
+	}
+	db, err := open(dir, "ro")
+	if errors.Is(err, os.ErrNotExist) {
+		return []BoardEntry{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	rows, err := db.QueryContext(ctx, `
+		SELECT project, json_extract(snapshot,'$.sessions'), coalesce(json_extract(snapshot,'$.references'),'[]'),
+			CASE WHEN json_extract(snapshot,'$.status') = 'blocked' THEN
+				(SELECT text FROM activity WHERE work_id=works.id AND kind='block' ORDER BY seq DESC LIMIT 1)
+			ELSE '' END, json_extract(snapshot,'$.checks')
+		FROM works WHERE (?='' OR project=?) AND json_extract(snapshot,'$.status') IN ('active','blocked')
+			AND json_array_length(snapshot,'$.sessions') > 0
+		ORDER BY json_extract(snapshot,'$.status')='blocked' DESC, seq DESC`, project, project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []BoardEntry{}
+	for rows.Next() {
+		var entry BoardEntry
+		var sessions, refs, raw []byte
+		if err := rows.Scan(&entry.Project, &sessions, &refs, &entry.Blocked, &raw); err != nil {
+			return nil, err
+		}
+		if len(raw) > 0 {
+			var checks map[string]Check
+			if err := json.Unmarshal(raw, &checks); err != nil {
+				return nil, err
+			}
+			counts := &CheckCounts{Total: len(checks)}
+			for _, check := range checks {
+				if !check.valid() {
+					return nil, errors.New("invalid Work verification")
+				}
+				if check.passed() {
+					counts.Passed++
+				} else if check.Latest != nil && check.Latest.Result == "fail" {
+					counts.Failed++
+					if check.Failures >= 2 {
+						counts.Repeated++
+					}
+				}
+			}
+			entry.Verification = counts
+		}
+		if err := json.Unmarshal(sessions, &entry.Sessions); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(refs, &entry.References); err != nil {
+			return nil, err
+		}
+		for i, ref := range entry.References {
+			if err := ref.Validate(); err != nil {
+				return nil, err
+			}
+			entry.References[i].Title = ""
+		}
+		out = append(out, entry)
+	}
+	return out, rows.Err()
+}
+
 func History(ctx context.Context, dir, id string) ([]Activity, error) {
+	return history(ctx, dir, id, "")
+}
+
+// VerificationHistory retrieves one task's checks across condition changes.
+// Unrelated reports and other tasks' evidence stay out of the response.
+func VerificationHistory(ctx context.Context, dir, id, task string) ([]Activity, error) {
+	if !valid(task) {
+		return nil, errors.New("task id required")
+	}
+	return history(ctx, dir, id, task)
+}
+
+func history(ctx context.Context, dir, id, task string) ([]Activity, error) {
 	if !valid(id) {
 		return nil, errors.New("work id required")
 	}
@@ -271,7 +377,11 @@ func History(ctx context.Context, dir, id string) ([]Activity, error) {
 		return nil, err
 	}
 	defer db.Close()
-	rows, err := db.QueryContext(ctx, "SELECT seq,kind,text,at FROM activity WHERE work_id=? ORDER BY seq", id)
+	query := "SELECT seq,kind,text,at FROM activity WHERE work_id=?"
+	if task != "" {
+		query += " AND kind IN ('expect','verify')"
+	}
+	rows, err := db.QueryContext(ctx, query+" ORDER BY seq", id)
 	if err != nil {
 		return nil, err
 	}
@@ -282,12 +392,26 @@ func History(ctx context.Context, dir, id string) ([]Activity, error) {
 		if err := rows.Scan(&a.Sequence, &a.Kind, &a.Text, &a.At); err != nil {
 			return nil, err
 		}
+		if a.Kind == "expect" || a.Kind == "verify" {
+			var event Verification
+			if json.Unmarshal([]byte(a.Text), &event) != nil || !valid(event.Task) || !event.Check.valid() ||
+				(a.Kind == "verify") != (event.Check.Latest != nil) {
+				return nil, errors.New("invalid Work verification history")
+			}
+			a.Verification, a.Text = &event, event.label()
+			if task != "" && event.Task != task {
+				continue
+			}
+		}
 		out = append(out, a)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	if len(out) == 0 {
+		if task != "" {
+			return nil, errors.New("no verification history for this task")
+		}
 		return nil, ErrNotFound
 	}
 	return out, nil

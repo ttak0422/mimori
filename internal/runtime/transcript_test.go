@@ -71,3 +71,37 @@ func BenchmarkTranscriptStream(b *testing.B) {
 		}
 	}
 }
+
+func TestRestoredHistoryCheckpointKeepsCurrentMetadata(t *testing.T) {
+	dir := t.TempDir()
+	m, err := load(dir, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.close()
+	body := strings.Repeat("日本語🧪 <>&\\ \"} ,\"Title\":\"changed\"\u2028\x00\n", 600)
+	s := &session{Summary: Summary{ID: "thread", Title: "original"}, text: transcript{restored: body}, recorded: transcript{restored: body}}
+	m.threads[s.ID] = s
+	check := func(text string) {
+		t.Helper()
+		if err := m.save(); err != nil {
+			t.Fatal(err)
+		}
+		idx, _, err := readIndex(m.file, false)
+		if err != nil || len(idx.Threads) != 1 {
+			t.Fatal(err)
+		}
+		row := idx.Threads[0]
+		if row.Title != s.Title || row.Unread != s.Unread || row.Transcript != text {
+			t.Fatal("incorrect transcript or stale metadata", len(row.Transcript))
+		}
+	}
+	check(body)
+	s.Title, s.Unread = "updated", true
+	s.appendText("not retained", false)
+	check(body)
+	s.appendText("approved", true)
+	check(body + "approved")
+	s.recorded = transcript{}
+	check("")
+}

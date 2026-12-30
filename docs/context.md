@@ -11,6 +11,7 @@ Goda's command queue. Browsing requires no harness selection.
 | --- | --- |
 | `:MimoriPR` | GitHub PR for the checked out branch |
 | `:MimoriPR 42` or `:MimoriIssue 9` | A GitHub PR or issue by number or full HTTPS URL |
+| `:MimoriPRGraph https://github.com/owner/repo/pull/42` | Branch relationships for the selected PR |
 | `:MimoriIssue` | Open GitHub issues in the repository |
 | `:MimoriTrack design notes` | Track search results in the selected vault |
 | `:MimoriContext track 101` | The saved body of Track note 101 |
@@ -32,7 +33,9 @@ results. Narrow the query when more matches are available.
 | `a` | Append the item, current comment, failed log or visual selection to the draft |
 | `l`, `L` | Link the item or the originating saved session to Work |
 | `W`, `n`, `x` | List Work, create a record there or confirm detaching a reference |
+| `gV`, `gH` | Manage a Work task's acceptance check or see its verification history |
 | `w`, `gL` | Toggle PR watching or load a failed GitHub Actions job on the selected row |
+| `gP` | Trace a GitHub PR from a Work reference, list result or PR detail |
 | `p` | Preview a GitHub write on a PR, issue or checked out branch |
 
 Enter on a Track detail opens the local file in a separate tab. A worktree
@@ -104,7 +107,112 @@ URL or absolute worktree path. Reads fail visibly when a service is
 unavailable. A failed refresh keeps the last snapshot marked stale until
 a successful refresh.
 
+## Verify a Work task
+
+Suppose a dashboard took 300 ms to open. Your target is at most 200 ms.
+A 220 ms result is an improvement and still fails. A 200 ms result passes.
+The numbers in this example are illustrative.
+
+1. Press `W` on a session. Use `L` to link it to existing or new Work.
+   The view is scoped to this profile and thread. Press `W` again to see
+   all projects. From `:MimoriWork`, press Enter on a task to focus it in
+   the context browser, or `C` to browse the project.
+2. Press `gV` on the Work header to add a task with a condition. On an
+   existing task, choose **Require verification for this task**.
+   Choose pass/fail, an inclusive maximum, or an inclusive minimum.
+   For a measurement, enter the unit, measured baseline and threshold.
+3. Press `gV` on that task to record an observation. Identify the tester
+   or run and include enough evidence to reproduce it, such as a revision,
+   command and input size. Choose **Record unchecked** to record a missing
+   prerequisite or invalidate a result after changing the code.
+4. Press `gH` to see the task's conditions and observations, newest first.
+   Press `-` to return. Press `a` on a current or historical record to
+   quote just that check in an editable draft. In history, press `gV` on
+   a repeated failure to compare it with the preceding failure under the
+   same condition. The draft asks whether the two share a cause and how
+   a regression test could catch it. With reviews enabled on the originating
+   parent, `gV` on a task also offers an independent review draft. The
+   reviewer can inspect the checkout and challenge the evidence. It
+   cannot execute tests.
+5. After a pass, choose **Mark this task done** in `gV`. A new failure,
+   an unchecked observation or a changed condition reopens that task.
+   Changing the condition starts a fresh count and preserves the history.
+   Other tasks retain their existing completion rules.
+
+With the same private `MIMORI_STATE_DIR` and CLI as the editor, the
+equivalent numeric check looks like this.
+
+```sh
+id=$(mimori work start --project editor --text 'Dashboard startup' | jq -r .id)
+task=$(mimori work expect --id "$id" --text 'Open 100 sessions' \
+  --unit ms --before 300 --at-most 200 | jq -r '.tasks[-1].id')
+mimori work verify --id "$id" --task "$task" --after 220 \
+  --by 'local run 1' --text 'Cold start, 100 sessions'
+mimori work verify --id "$id" --task "$task" --after 200 \
+  --by 'local run 2' --text 'Same fixture after the change'
+mimori work history --id "$id" --task "$task"
+mimori work done --id "$id" --task "$task"
+```
+
+For an existing task, add `--task ID` to `expect`. Omit all measurement
+flags for a behavior check. Supply `--result pass` or `--result fail`
+instead of `--after`. Both kinds accept `--result unchecked` with a reason.
+Decimals use a period, with no exponent or unit suffix. For retries, reuse
+the same `--token` for one observation and a new token for a new run.
+The editor also sends `--if-seq` with the latest `recent[0].sequence`
+from the Work record. A concurrent edit requires a refresh. Scripts can
+use the same guard for `expect`, `verify` and `done`.
+
+`work list --provider PROFILE --session ID` returns linked, unfinished
+Work. The board gets counts only for verification. Full records and
+history contain plaintext user-supplied evidence, even when conversation
+history is off. Keep secrets out. A source label is a claim by the person
+recording the result. Mimori does not authenticate it, re-run a command,
+track HEAD automatically, approve a PR or merge anything. Older clients
+can read the original fields. They cannot overwrite a Work record that
+has verification conditions.
+
+## Follow a PR stack
+
+Press `gP` on a PR or on a board session with a linked GitHub PR.
+The dot marks the starting PR. Read the tree from the base toward its
+dependent changes. A fork can depend on a branch in the base repository.
+Its own branch cannot supply the base of a PR there. Multiple possible
+parents are named explicitly. Cycles have a return arrow.
+
+Rows show the signed-in GitHub user's direct review request, authorship or
+assignment, then the CI rollup, review decision, conflicts and branch
+when available. Enter opens a PR. Press `-` to go back a page, `r` to
+re-read the graph, or `q` to return to the board or other source.
+Following a relationship leaves Work links and watches unchanged.
+
+Mimori uses the authenticated `gh` CLI. It follows matching open head
+and base branches within the URL's repository and checks that their commit
+IDs agree. Traversal stops at the default branch. A closed or merged starting
+PR stands alone. The default is 20 PRs, with at most seven GitHub queries,
+eight branch filters per query and 25 matches per filter. A partial graph
+is labeled. Use `gP` on a boundary PR to continue. An inconsistent read
+requires a refresh.
+
+On the board `c` reads checks and review state for one explicitly linked
+PR. It skips the discussion. A failed refresh keeps the last result marked
+stale. Results also age out after five minutes. Press `c` to check again.
+`r` on the board refreshes local sessions and Work only.
+
+```sh
+mimori work list --board
+mimori context github-pr --target https://github.com/owner/repo/pull/42 --summary
+mimori context github-pr --target https://github.com/owner/repo/pull/42 --graph --limit 30
+```
+
 ## GitHub reviews and checks
+
+The context view and the dashboard have independent watches. Use `gw` on a
+dashboard PR link for monitoring that continues after the editor closes.
+The parent owns the watch. `gW` opens activity and Enter shows the current
+record. Watch changes reach the parent once per observed state. Unlinking,
+stopping a watch and completing Work are separate actions. See
+[PR monitoring](orchestration.md#pull-requests-and-issues).
 
 Use `w` on an open or draft PR to check that PR every minute while the
 view is visible. Changes to the head, state, checks, review decision or
@@ -118,7 +226,8 @@ approve, request changes, or close or reopen an issue. On a worktree
 it creates a draft PR against the repository default branch. The published
 branch must match the local commit. Push any new commits separately.
 Review the account, target, revision and text in the confirmation dialog.
-Cancel is the default. Other services are read-only.
+Cancel is the default. This context menu publishes to GitHub. The
+`mimori issue` CLI also supports confirmed Linear and Jira writes.
 
 For scripts, `mimori github prepare [PR_OR_ISSUE_URL]` returns the plan.
 Omit the URL for the checked out branch. Give `mimori github publish --confirm`
@@ -127,7 +236,10 @@ any required fields. Actions are `comment`, `reply` (with `reply_to`),
 `review`, `request-changes`, `approve`, `close-issue`, `reopen-issue` and
 `create-pr` (with `title`). Include `body` for comments, replies, review
 comments and change requests. The CLI rechecks the plan before making a
-single write. If the result is uncertain, inspect GitHub before retrying.
+single write. Additional actions include `edit`, `ready`, `update-branch`,
+`push`, `rerun`, `merge` and `queue`. Use `github prepare-push` for a push.
+If delivery is uncertain, inspect GitHub and `mimori github writes` before
+resolving the receipt. A watch notification never authorizes a write.
 
 ## Lua integration
 

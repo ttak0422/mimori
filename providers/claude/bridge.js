@@ -3,6 +3,9 @@ import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { start } from "./bedrock.js";
+import { trackTasks } from "./tasks.js";
+
+const tasks = trackTasks(send);
 
 const input = createInterface({ input: process.stdin });
 const pending = new Map();
@@ -148,7 +151,19 @@ function legacyProcessEnv(provider) {
   return env;
 }
 
-async function run({ provider, cli, prompt, resume, forkFrom, model, effort, plan }) {
+async function run({
+  provider,
+  cli,
+  prompt,
+  resume,
+  forkFrom,
+  model,
+  effort,
+  plan,
+  reviewer,
+  reviewTools,
+  instructions,
+}) {
   handle = start({
     cwd: process.cwd(),
     env: provider === "claude-code" ? undefined : legacyProcessEnv(provider),
@@ -158,11 +173,23 @@ async function run({ provider, cli, prompt, resume, forkFrom, model, effort, pla
     model,
     effort,
     plan,
+    reviewer,
+    reviewTools,
+    instructions,
+    callReview: async (tool, args, signal) => {
+      const reply = await request(
+        { kind: "tool", tool, arguments: args },
+        signal,
+      );
+      return reply?.toolResult;
+    },
     resume: resume || undefined,
     forkFrom,
     decide,
     ask,
-    tools: ["Read", "Glob", "Grep", "Edit", "Write", "Bash", "AskUserQuestion"],
+    tools: ["Read", "Glob", "Grep", "Edit", "Write", "Bash", "AskUserQuestion",
+      ...(provider === "claude-code" && !reviewer ? ["Agent", "Monitor", "Workflow", "TaskStop"] : []),
+    ],
   });
   function writeText(text) {
     if (text.trim()) active.hasText = true;
@@ -183,8 +210,8 @@ async function run({ provider, cli, prompt, resume, forkFrom, model, effort, pla
   }
   for await (const event of handle.messages()) {
     // Informational SDK events may arrive between completed turns.
-    if (!active) continue;
     const m = event.message;
+    if (tasks.observe(m, active?.run) || !active) continue;
     if (active.unconfirmed.size && !m.parent_tool_use_id) {
       for (const uuid of m.user_message_uuids ?? [m.user_message_uuid]) {
         // Once the next reply starts, let it run as long as needed,
@@ -217,8 +244,12 @@ async function run({ provider, cli, prompt, resume, forkFrom, model, effort, pla
       warnUnconfirmedSteers();
       send({
         kind: "end",
+        tokens: (m.usage?.input_tokens ?? 0) + (m.usage?.output_tokens ?? 0),
         id: event.sessionId,
         status: event.status,
+        ...(event.status === "completed"
+          ? { report: m.result || active.report || "" }
+          : {}),
         text:
           event.status === "failed"
             ? m.result || m.errors?.join("\n") || "Claude failed"
@@ -244,6 +275,17 @@ async function run({ provider, cli, prompt, resume, forkFrom, model, effort, pla
       }
     } else if (m.type === "assistant") {
       if (!m.parent_tool_use_id && !m.error) reportModel(m.message.model);
+      if (
+        !m.parent_tool_use_id &&
+        !m.error &&
+        !m.message.content.some((part) => part.type === "tool_use")
+      ) {
+        const report = m.message.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n");
+        if (report.trim()) active.report = report;
+      }
       // The SDK repeats complete text blocks after streaming their deltas.
       for (const part of m.message.content) {
         if (part.type === "text" && (active.streamed || part.text))
@@ -288,7 +330,16 @@ function begin(msg) {
       prompts = new PassThrough({ objectMode: true });
     run({ ...msg, prompt: prompts ?? prompt }).then(() => input.close(), fail);
   }
-  prompts?.write(userMessage(prompt));
+  // Keep reviewer text out of the SDK system prompt.
+  prompts?.write(
+    userMessage(
+      msg.reviewReport || msg.turnData
+        ? [prompt, msg.turnData, msg.reviewReport]
+            .filter((text) => typeof text === "string" && text.length)
+            .map((text) => ({ type: "text", text }))
+        : prompt,
+    ),
+  );
 }
 
 process.stdout.on("error", () => input.close());
@@ -302,6 +353,7 @@ input.on("line", (line) => {
   if (input.closed) return;
   try {
     const msg = JSON.parse(line);
+    if ("stopTask" in msg) return void tasks.stop(msg, handle);
     if ("steer" in msg) return steer(msg);
     if ("prompt" in msg) return begin(msg);
     if (!active || msg.run !== active.run || active.stopping) return;

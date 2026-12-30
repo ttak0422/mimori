@@ -27,10 +27,11 @@ type Session struct {
 }
 
 type Activity struct {
-	Sequence int64  `json:"sequence"`
-	Kind     string `json:"kind"`
-	Text     string `json:"text"`
-	At       string `json:"at"`
+	Sequence     int64         `json:"sequence"`
+	Kind         string        `json:"kind"`
+	Text         string        `json:"text"`
+	At           string        `json:"at"`
+	Verification *Verification `json:"verification,omitempty"`
 }
 
 type Work struct {
@@ -40,6 +41,7 @@ type Work struct {
 	Status     string               `json:"status"`
 	Updated    string               `json:"updated"`
 	Tasks      []Task               `json:"tasks"`
+	Checks     map[string]Check     `json:"checks,omitempty"`
 	Sessions   []Session            `json:"sessions"`
 	References []resource.Reference `json:"references"`
 	Recent     []Activity           `json:"recent"`
@@ -48,7 +50,10 @@ type Work struct {
 type Change struct {
 	Action, ID, Project, Text, Task, Provider, Session string
 	// Leave the byte representation of pre-reference retry requests unchanged.
-	Reference *resource.Reference `json:",omitempty"`
+	Reference   *resource.Reference `json:",omitempty"`
+	Goal        *Goal               `json:",omitempty"`
+	Observation *Observation        `json:",omitempty"`
+	IfSeq       string              `json:",omitempty"`
 }
 
 func valid(s string) bool {
@@ -58,6 +63,9 @@ func valid(s string) bool {
 func (c Change) validate() error {
 	if c.Action != "start" && !valid(c.ID) {
 		return errors.New("work id required")
+	}
+	if (c.Goal != nil) != (c.Action == "expect") || (c.Observation != nil) != (c.Action == "verify") {
+		return errors.New("inconsistent verification action")
 	}
 	switch c.Action {
 	case "start":
@@ -81,6 +89,15 @@ func (c Change) validate() error {
 		if !valid(c.Task) {
 			return errors.New("task id required")
 		}
+	case "expect":
+		if c.Task != "" && !valid(c.Task) {
+			return errors.New("invalid task id")
+		}
+		return c.Goal.validate()
+	case "verify":
+		if !valid(c.Task) || !valid(c.Observation.Text) || !valid(c.Observation.By) {
+			return errors.New("verify requires a task, source (--by) and single-line evidence or reason (--text)")
+		}
 	case "resume", "complete":
 	default:
 		return errors.New("unknown work action")
@@ -93,6 +110,8 @@ func (w *Work) apply(c Change) (Activity, error) {
 		return Activity{}, errors.New("resume completed work before editing")
 	}
 	text := c.Text
+	var event *Verification
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	switch c.Action {
 	case "start":
 		var id [16]byte
@@ -117,10 +136,20 @@ func (w *Work) apply(c Change) (Activity, error) {
 		text = "Completed"
 	case "add":
 		w.Tasks = append(w.Tasks, Task{ID: fmt.Sprint(len(w.Tasks) + 1), Title: text})
+	case "expect", "verify":
+		var err error
+		event, err = w.verify(c, now)
+		if err != nil {
+			return Activity{}, err
+		}
+		text = event.label()
 	case "done":
 		text = ""
 		for i, t := range w.Tasks {
 			if t.ID == c.Task && !t.Done {
+				if check, ok := w.Checks[t.ID]; ok && !check.passed() {
+					return Activity{}, errors.New("record a passing verification for this task first")
+				}
 				w.Tasks[i].Done = true
 				text = t.Title
 				break
@@ -157,6 +186,6 @@ func (w *Work) apply(c Change) (Activity, error) {
 			text += " in " + ref.Vault
 		}
 	}
-	w.Updated = time.Now().UTC().Format(time.RFC3339Nano)
-	return Activity{Kind: c.Action, Text: text, At: w.Updated}, nil
+	w.Updated = now
+	return Activity{Kind: c.Action, Text: text, At: w.Updated, Verification: event}, nil
 }

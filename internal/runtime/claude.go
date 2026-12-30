@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"os/exec"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/ttak0422/mimori/v2/internal/turn"
@@ -15,22 +17,30 @@ import (
 var node, bridge string
 
 type claudeEvent struct {
+	Job                                nativeEvent
+	Tokens                             int64
 	Run, Kind, ID, Text, Status, Model string
+	Tool, Report                       string
+	Arguments                          json.RawMessage
 	Questions                          []Question
 }
 
 // A thread has at most one active run. The bridge owns one SDK query for
 // that thread, but the wire run ID and all approvals change on every send.
 type claudeProcess struct {
-	model  string // Requested override. The CLI may resolve an alias differently.
-	effort string
-	plan   bool
-	ctx    context.Context
-	close  context.CancelFunc
-	cmd    *exec.Cmd
-	input  *json.Encoder
-	events chan claudeEvent
-	done   chan struct{}
+	write        sync.Mutex
+	owners       map[string]*run
+	model        string // Requested override. The CLI may resolve an alias differently.
+	effort       string
+	plan         bool
+	continuation bool
+	contract     string
+	ctx          context.Context
+	close        context.CancelFunc
+	cmd          *exec.Cmd
+	input        *json.Encoder
+	events       chan claudeEvent
+	done         chan struct{}
 
 	// Protected by the manager lock. A closed lease releases any late
 	// delivery that was already waiting when the previous run finished.
@@ -71,6 +81,12 @@ func (p *claudeProcess) read(m *manager, s *session, out io.Reader) {
 		p.cmd.Wait()
 		m.Lock()
 		s.claude = nil
+		for _, b := range s.background {
+			if p.owners[b.Run] != nil && !b.ended() && strings.HasPrefix(b.Kind, "claude-") {
+				b.State, b.Reason, b.stop = "unknown", "Claude closed before task completion", nil
+				m.signal()
+			}
+		}
 		m.Unlock()
 		close(p.done)
 	}()
@@ -83,7 +99,28 @@ func (p *claudeProcess) read(m *manager, s *session, out io.Reader) {
 		}
 		m.Lock()
 		lease := p.lease
+		owner := p.owners[e.Run]
 		m.Unlock()
+		if e.Kind == "background" {
+			if owner != nil && strings.HasPrefix(e.Job.Kind, "claude-") {
+				var stop func() error
+				if e.Job.Native != "" {
+					job, run := e.Job, e.Run
+					stop = func() error {
+						if p.ctx.Err() != nil {
+							return errors.New("task connection closed")
+						}
+						message := fields{"run": run, "stopTask": job.Native}
+						if job.NativeRun != "" {
+							message["nativeRun"] = job.NativeRun
+						}
+						return p.send(message)
+					}
+				}
+				owner.nativeEvent(e.Job, stop)
+			}
+			continue
+		}
 		if lease == nil {
 			continue
 		}
@@ -96,6 +133,12 @@ func (p *claudeProcess) read(m *manager, s *session, out io.Reader) {
 	}
 }
 
+func (p *claudeProcess) send(msg fields) error {
+	p.write.Lock()
+	defer p.write.Unlock()
+	return p.input.Encode(msg)
+}
+
 func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 	r.Lock()
 	previous := r.s.claude
@@ -106,7 +149,7 @@ func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 	override, effort, plan := r.s.Model, r.s.Effort, r.s.Plan
 	// Wait for the previous query to close before resuming the same native
 	// session with a different model, reasoning effort or tool set.
-	if previous != nil && (previous.model != override || previous.effort != effort || previous.plan != plan) {
+	if previous != nil && (previous.model != override || previous.effort != effort || previous.plan != plan || previous.continuation != (r.delivery != nil) || previous.contract != r.contract) {
 		previous.retire()
 	}
 	if previous != nil && previous.ctx.Err() == nil {
@@ -130,7 +173,7 @@ func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if r.provider == "claude-code" {
+	if r.driver() == "claude-code" {
 		model = override
 	}
 	if err = r.ctx.Err(); err != nil {
@@ -158,10 +201,11 @@ func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 		return nil, nil, err
 	}
 	p := &claudeProcess{
-		model:  override,
-		effort: effort,
-		plan:   plan,
-		ctx:    ctx, close: cancel, cmd: cmd, input: json.NewEncoder(in),
+		model:        override,
+		effort:       effort,
+		plan:         plan,
+		continuation: r.delivery != nil, contract: r.contract,
+		ctx: ctx, close: cancel, cmd: cmd, input: json.NewEncoder(in),
 		events: make(chan claudeEvent), done: make(chan struct{}), lease: make(chan struct{}),
 	}
 	r.Lock()
@@ -175,7 +219,11 @@ func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 	r.Unlock()
 	go p.read(r.manager, r.s, out)
 
-	request := fields{"provider": r.provider, "cli": cli, "resume": r.s.Native}
+	request := fields{"provider": r.driver(), "cli": cli, "resume": r.s.Native}
+	if specs, instructions := r.tools(); instructions != "" {
+		request["instructions"], request["reviewTools"] = instructions, specs
+		request["reviewer"] = r.s.ReviewID != ""
+	}
 	if plan {
 		request["plan"] = true
 	}
@@ -186,7 +234,7 @@ func (r *run) acquireClaude() (*claudeProcess, fields, error) {
 	if model != "" {
 		request["model"] = model
 	}
-	if r.provider == "claude-code" && effort != "" {
+	if r.driver() == "claude-code" && effort != "" {
 		request["effort"] = effort
 	}
 	return p, request, nil
@@ -197,13 +245,19 @@ func (r *run) releaseClaude(p *claudeProcess, status turn.Status) {
 	m.Lock()
 	close(p.lease)
 	p.lease = nil
-	if status == turn.Completed && m.provider == "claude-code" && r.ctx.Err() == nil &&
+	if status == turn.Completed && r.driver() == "claude-code" && s.ReviewID == "" && r.ctx.Err() == nil &&
 		s.Native != "" && p.ctx.Err() == nil && !m.closed {
 		var timer *time.Timer
 		timer = time.AfterFunc(m.idleTimeout(), func() {
 			m.Lock()
 			defer m.Unlock()
 			if p.idle == timer {
+				for _, b := range s.background {
+					if strings.HasPrefix(b.Kind, "claude-") && !b.ended() && b.State != "unknown" {
+						timer.Reset(m.idleTimeout())
+						return
+					}
+				}
 				p.retire()
 			}
 		})
@@ -228,6 +282,12 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 		return turn.Failed, err
 	}
 	defer func() { r.releaseClaude(p, status) }()
+	r.Lock()
+	if p.owners == nil {
+		p.owners = map[string]*run{}
+	}
+	p.owners[r.key.Turn] = r
+	r.Unlock()
 	lease := p.lease
 	defer r.watchInterrupt(p.ctx, func() {
 		r.Lock()
@@ -237,12 +297,18 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 		}
 	})()
 	send := func(msg fields) error {
-		if r.provider == "claude-code" {
+		if r.driver() == "claude-code" {
 			msg["run"] = r.key.Turn
 		}
-		return p.input.Encode(msg)
+		return p.send(msg)
 	}
 	request["prompt"] = prompt
+	if data := r.turnData(); data != "" {
+		request["turnData"] = data
+	}
+	if r.delivery != nil {
+		request["reviewReport"] = string(raw(r.deliveryReports()))
+	}
 	if r.ctx.Err() != nil {
 		return turn.Interrupted, nil
 	}
@@ -252,8 +318,11 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 		return turn.Disconnected, err
 	}
 	a := approvals{map[string]string{}, make(chan answer)}
+	replies := make(toolReplies)
+	toolReply := func(id string, res toolResponse) error { return send(fields{"id": id, "toolResult": res}) }
+	reviewer := r.s.ReviewID != ""
 	var steers <-chan *steer
-	if r.provider == "claude-code" {
+	if r.driver() == "claude-code" {
 		steers = r.enableSteering()
 	}
 	stop := r.ctx.Done()
@@ -268,9 +337,17 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 			if r.dispatchSteer(p) {
 				err = send(fields{"id": p.id, "steer": p.text})
 			}
+		case result := <-replies:
+			err = toolReply(result.id, result.result)
 		case x := <-a.replies:
 			if a.live(x) {
 				live := r.ctx.Err() == nil
+				if reviewer {
+					if err = toolReply(x.id, x.reviewAnswer(live)); err != nil {
+						return turn.Disconnected, err
+					}
+					continue
+				}
 				reply := fields{"id": x.id, "allow": x.allow && live}
 				if x.question && live {
 					reply["answers"] = x.values
@@ -278,7 +355,7 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 				err = send(reply)
 			}
 		case e := <-p.events:
-			if r.provider == "claude-code" {
+			if r.driver() == "claude-code" {
 				if e.Run == "" {
 					return turn.Disconnected, errors.New("missing Claude run ID")
 				}
@@ -287,12 +364,20 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 				}
 			}
 			switch e.Kind {
+			case "tool":
+				var reply *toolResponse
+				reply, err = replies.dispatch(r, e.ID, e.Tool, e.Arguments, &a)
+				if err == nil && reply != nil {
+					err = toolReply(e.ID, *reply)
+				}
 			case "steered":
 				r.acknowledgeSteer(e.ID, nil)
 			case "steer_error":
 				r.acknowledgeSteer(e.ID, errors.New("Claude rejected steer: "+e.Text))
 			case "session":
-				err = r.sessionID(e.ID)
+				// An init event identifies the session even if the bridge
+				// disconnects before processing the review report.
+				err = r.sessionID(e.ID, false)
 				r.activity("Thinking")
 			case "model":
 				r.observedModel(e.Model)
@@ -302,21 +387,33 @@ func (r *run) claude(prompt string) (status turn.Status, err error) {
 			case "text":
 				r.write(e.Text)
 			case "approval":
-				err = a.register(r, e.ID, e.Text, nil)
+				if reviewer {
+					err = send(fields{"id": e.ID, "allow": false})
+				} else {
+					err = a.register(r, e.ID, e.Text, nil)
+				}
 			case "question":
+				if reviewer {
+					return turn.Disconnected, errors.New("unexpected reviewer permission request")
+				}
 				if len(e.Questions) == 0 {
 					return turn.Disconnected, errors.New("missing Claude questions")
 				}
 				err = a.register(r, e.ID, e.Text, e.Questions)
 			case "expired":
 				a.expire(r, e.ID)
+			case "usage":
+				r.usage(e.Tokens)
 			case "end":
+				r.usage(e.Tokens)
 				if e.ID != "" {
-					if err := r.sessionID(e.ID); err != nil {
+					if err := r.sessionID(e.ID, false); err != nil {
 						return turn.Disconnected, err
 					}
 				}
 				if e.Status == "completed" {
+					r.report = e.Report
+					r.confirmReview()
 					if r.forkFrom != "" && r.s.Native == "" {
 						return turn.Disconnected, errors.New("missing Claude fork session ID")
 					}

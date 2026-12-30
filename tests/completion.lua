@@ -101,6 +101,19 @@ local function check()
   step("zz", base .. "@zz", true, false)
   step("<Down>", base .. "@zz", true, false, "@zz-test.lua")
   step("<CR>", base .. "@zz-test.lua ", false, false)
+  step("<CR>", base .. "@zz-test.lua \n", false, false)
+  step("/au", base .. "@zz-test.lua \n/au", true, false)
+  step("<Down>", base .. "@zz-test.lua \n/au", true, false, "/audit")
+  local audit = vim.rpcrequest(
+    job,
+    "nvim_exec_lua",
+    [[
+    local a = require("mimori.audit")
+    return table.concat(a.draft(a.topics[1], ""), "\n")
+  ]],
+    {}
+  )
+  step("<CR>", base .. "@zz-test.lua \n" .. audit, false, false)
 end
 local ok, why = pcall(check)
 fn.jobstop(job)

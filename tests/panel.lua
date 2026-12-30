@@ -13,14 +13,18 @@ local rows = {
   { ID = "B", Title = "Second", ActualModel = "resolved", Status = "completed", Cwd = root, Native = "second" },
   { ID = "old", ParentID = "B", Title = "Earlier BTW", Status = "completed", Cwd = root, Native = "old" },
 }
-local pending, probe
+local pending, probe, transcript
 client.request = function(profile, req, done)
   if req.Op == "probe" then
     probe = done
     return
   end
   if req.Op == "list" then
-    done({ Threads = profile.id == "codex" and rows or {}, ID = req.ID, Text = "Answer " .. (req.ID or "") })
+    done({
+      Threads = profile.id == "codex" and rows or {},
+      ID = req.ID,
+      Text = transcript or "Answer " .. (req.ID or ""),
+    })
     return
   end
   assert(not pending and profile.id == "codex" and req.ID == "A")
@@ -71,14 +75,20 @@ local function key(keys)
   vim.cmd.stopinsert()
   fn.feedkeys(vim.keycode(keys), "xt")
 end
-local function history()
+local function history(group)
   local ns = api.nvim_get_namespaces()["mimori-scrollback"]
   local marks = api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })
   local lines = {}
   for _, row in ipairs(marks[1][4].virt_lines) do
-    lines[#lines + 1] = row[1][1]
+    local parts = {}
+    for _, chunk in ipairs(row) do
+      if not group or chunk[2] == group then
+        parts[#parts + 1] = chunk[1]
+      end
+    end
+    lines[#lines + 1] = table.concat(parts)
   end
-  return table.concat(lines, "\n")
+  return table.concat(lines, group and "" or "\n")
 end
 
 mimori.setup({ state_dir = root, panel = host, interval = 60000 })
@@ -86,6 +96,23 @@ vim.cmd("MimoriToggle")
 local first = right
 local list = check("mimori-list", first)
 assert(vim.wo.winbar == "Sessions")
+key("B")
+local board = check("mimori-board", first)
+assert(not vim.wo.wrap and vim.wo.cursorline)
+key("j")
+assert(api.nvim_get_current_line():find("Second", 1, true))
+key("<CR>")
+check("mimori", first)
+assert(vim.b.mimori_thread == "codex/B" and vim.wo.wrap)
+key("B")
+assert(check("mimori-board", first) == board and api.nvim_get_current_line():find("Second", 1, true))
+key("q")
+check()
+vim.cmd("MimoriToggle")
+first = right
+assert(check("mimori-board", first) == board and api.nvim_get_current_line():find("Second", 1, true))
+key("<BS>")
+assert(check("mimori-list", first) == list and vim.wo.wrap and vim.wo.winbar == "Sessions")
 local input, finish = vim.ui.input
 vim.ui.input = function(opts, cb)
   assert(opts.default == "First")
@@ -100,9 +127,16 @@ key("k")
 vim.ui.input = input
 assert(not pending)
 -- Starting a reply without opening the conversation still fetches its history.
+local bold = "**" .. ("日本語"):rep(8) .. "**"
+transcript = "Answer A\n\ncodex\n## 確認\n\n" .. bold .. "\n\n~~~lua\nlocal count = 42\n~~~"
 vim.cmd("MimoriSend")
 check("mimori-input", first)
 assert(history():find("Answer A", 1, true) and api.nvim_get_current_line() == "")
+assert(history("MimoriRole") == "codex")
+assert(history("@markup.heading.2.markdown"):find("確認", 1, true))
+assert(history("@markup.strong.markdown_inline") == bold)
+assert(history("@keyword.lua") == "local" and history("@number.lua") == "42")
+transcript = nil
 key("q")
 key("<BS>")
 assert(check("mimori-list", first) == list)
@@ -125,6 +159,30 @@ assert(
 )
 key("i")
 local draft = check("mimori-input", first)
+-- Reopening a draft must also pick up changes made while viewing the
+-- conversation. A visible fragment can start in the middle of a fence.
+assert(not history():find("count", 1, true))
+local function stream(text)
+  transcript = text
+  mimori.refresh()
+  assert(check("mimori-input", first) == draft and api.nvim_get_current_line() == "")
+end
+local code = ("local item = 19\n"):rep(100)
+stream("~~~lua\n" .. code .. "local last = 23\n~~~")
+assert(history("@number.lua"):find("23", 1, true))
+stream("~~~lua\n" .. code .. "local last = 24\n~~~")
+assert(history("@number.lua"):find("24", 1, true))
+stream("~~~unavailable\n" .. code .. "local last = 25\n~~~")
+assert(history("@number.lua") == "" and history():find("last = 25", 1, true))
+stream("~~~lua\n" .. code:rep(24) .. "local last = 26\n~~~")
+assert(history("Normal"):find("last = 26", 1, true))
+vim.treesitter.stop(chat)
+stream("~~~lua\nlocal last = 27\n~~~")
+assert(history("Normal"):find("last = 27", 1, true))
+vim.treesitter.start(chat, "markdown")
+stream("~~~lua\nlocal last = 28\n~~~")
+assert(history("@number.lua") == "28")
+stream(nil)
 assert(vim.wo.winbar == "移行 100%%  ·  small · high")
 vim.cmd("MimoriMode plan")
 assert(history():find("Reply · Plan", 1, true))

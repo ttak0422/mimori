@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"os/signal"
 	"syscall"
 
 	"github.com/Shougo/goda.vim/host"
 	"github.com/Shougo/goda.vim/sdk"
+	"github.com/ttak0422/mimori/v2/internal/application"
+	"github.com/ttak0422/mimori/v2/internal/flow"
 	rt "github.com/ttak0422/mimori/v2/internal/runtime"
 	"github.com/ttak0422/mimori/v2/internal/work"
 )
@@ -58,7 +61,22 @@ func request(ctx context.Context, h sdk.Host, args []any) (any, error) {
 func main() {
 	syscall.Umask(0077)
 	if len(os.Args) == 4 && os.Args[1] == "serve" {
-		if err := rt.Serve(os.Args[2], os.Args[3]); err != nil {
+		if err := rt.ServeWith(os.Args[2], os.Args[3], application.Operations()); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	// flow.Ensure re-executes the current host, including when a parent
+	// started in Neovim accepts a workflow or a watch before the first CLI.
+	if len(os.Args) == 5 && os.Args[1] == "coordinator" && os.Args[2] == "serve" && os.Args[3] == "--state-dir" {
+		e, err := flow.Open(os.Args[4], true)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer e.Close()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err = e.Serve(ctx, false); err != nil && ctx.Err() == nil {
 			log.Fatal(err)
 		}
 		return

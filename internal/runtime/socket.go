@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,8 +29,7 @@ func endpoint(dir, provider string, create bool) (stateDir, socketPath string, e
 	if err != nil {
 		return dir, "", err
 	}
-	// Darwin limits the sockaddr path to 104 bytes.
-	root := fmt.Sprintf("/tmp/mimori-%d-%x", os.Getuid(), sha256.Sum256([]byte(real)))
+	root := state.SocketDir(real)
 	if err := state.PrivateDir(root, create); err != nil {
 		return real, "", err
 	}
@@ -65,8 +63,9 @@ func Call(q Request) (Response, error) {
 	}
 	// A list covers every supported adapter, including ones never used here.
 	// Read existing sessions without creating state or starting a daemon.
-	dir, path, err := endpoint(filepath.Join(q.Dir, q.Provider), q.Provider, q.Op != "list")
-	if err != nil && !(q.Op == "list" && errors.Is(err, os.ErrNotExist)) {
+	read := readOnly(q)
+	dir, path, err := endpoint(filepath.Join(q.Dir, q.Provider), q.Provider, !read)
+	if err != nil && !(read && errors.Is(err, os.ErrNotExist)) {
 		return result, err
 	}
 	dial := func() (net.Conn, error) { return net.DialTimeout("unix", path, 300*time.Millisecond) }
@@ -79,7 +78,7 @@ func Call(q Request) (Response, error) {
 			return result, err
 		}
 		// Opening a sidebar must not start a provider or pin a daemon environment.
-		if q.Op == "list" {
+		if read {
 			m, e := load(dir, q.Provider)
 			if e != nil {
 				return result, e
@@ -109,32 +108,40 @@ func Call(q Request) (Response, error) {
 		}
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(4 * time.Second))
+	deadline := 4 * time.Second
+	if q.Op == "thread" {
+		deadline = 52 * time.Second
+	}
+	conn.SetDeadline(time.Now().Add(deadline))
 	if err := json.NewEncoder(conn).Encode(q); err != nil {
 		return result, err
 	}
 	err = json.NewDecoder(io.LimitReader(conn, 16<<20)).Decode(&result)
+	if err == nil && q.Op == "thread" && result.Error == "" && result.Protocol != ProtocolVersion {
+		return Response{}, errors.New("incompatible daemon, inspect the request before retrying")
+	}
 	return result, err
 }
 
-func Serve(dir, provider string) error {
+func Serve(dir, provider string) error { return ServeWith(dir, provider, nil) }
+func ServeWith(dir, provider string, app Application) error {
 	dir, path, err := endpoint(dir, provider, true)
 	if err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(dir, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lock, err := state.Lock(filepath.Join(dir, "daemon.lock"))
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return err
-	}
-	m, err := load(dir, provider)
+	m, err := loadThreads(dir, provider, true)
 	if err != nil {
 		return err
 	}
 	defer m.close()
+	m.application = app
+	m.clearStaleSecrets()
+	m.recoverAccepted()
 	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -149,12 +156,29 @@ func Serve(dir, provider string) error {
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				m.Lock()
+				if !m.closed {
+					m.sweep(time.Now().UnixMilli())
+				}
+				m.Unlock()
+			case <-done:
+				return
+			}
+		}
+	}()
+	go func() {
 		select {
 		case <-stop:
 			listener.Close()
 		case <-done:
 		}
 	}()
+	server := newSocketServer(m)
 	for {
 		listener.SetDeadline(time.Now().Add(30 * time.Minute))
 		conn, err := listener.Accept()
@@ -166,6 +190,11 @@ func Serve(dir, provider string) error {
 				m.Lock()
 				busy := false
 				for _, s := range m.threads {
+					for _, b := range s.background {
+						if !b.ended() && b.stop != nil {
+							busy = true
+						}
+					}
 					if s.active != nil || len(s.queue) > 0 {
 						busy = true
 						break
@@ -179,14 +208,90 @@ func Serve(dir, provider string) error {
 			}
 			return err
 		}
+		server.accept(conn)
+	}
+}
+
+// Each request gets a separate connection. Reserve capacity for interventions
+// even while editors are blocked reading large histories or waiting for turns.
+type socketServer struct {
+	manager                                     *manager
+	open, wait, detail, summary, control, other chan struct{}
+}
+
+func newSocketServer(m *manager) *socketServer {
+	s := &socketServer{manager: m,
+		wait: make(chan struct{}, 64), detail: make(chan struct{}, 8),
+		summary: make(chan struct{}, 8), control: make(chan struct{}, 16), other: make(chan struct{}, 24)}
+	// Limit undecoded frames too, allowing a burst of 16 new connections.
+	s.open = make(chan struct{}, cap(s.wait)+cap(s.detail)+cap(s.summary)+cap(s.control)+cap(s.other)+16)
+	return s
+}
+
+func (s *socketServer) accept(conn net.Conn) {
+	select {
+	case s.open <- struct{}{}:
 		go func() {
-			defer conn.Close()
-			conn.SetDeadline(time.Now().Add(5 * time.Second))
-			var q Request
-			if json.NewDecoder(io.LimitReader(conn, 512<<10)).Decode(&q) == nil {
-				result := m.handle(q)
-				json.NewEncoder(conn).Encode(result)
-			}
+			defer func() { <-s.open }()
+			s.serve(conn)
+		}()
+	default:
+		conn.Close()
+	}
+}
+
+func (s *socketServer) lane(q Request) chan struct{} {
+	op := q.Op
+	if op == "thread" {
+		op = q.Action
+		if op == "wait" {
+			return s.wait
+		}
+	}
+	switch op {
+	case "stop", "stop-tree", "force-stop", "answer", "secret", "allow", "deny", "background-stop":
+		return s.control
+	case "list":
+		if q.ID == "" {
+			return s.summary
+		}
+		return s.detail
+	case "summary", "children":
+		return s.summary
+	case "read", "history", "search", "diff", "activities", "artifact", "result", "background-read", "transfer-inspect", "queue-list", "queue-get":
+		return s.detail
+	}
+	return s.other
+}
+
+func (s *socketServer) serve(conn net.Conn) {
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	var q Request
+	if err := json.NewDecoder(io.LimitReader(conn, 4<<20)).Decode(&q); err != nil {
+		return
+	}
+	lane := s.lane(q)
+	select {
+	case lane <- struct{}{}:
+		defer func() { <-lane }()
+	default:
+		json.NewEncoder(conn).Encode(Response{Protocol: ProtocolVersion, Error: "too many concurrent requests of this kind, retry later"})
+		return
+	}
+	if q.Op == "thread" {
+		conn.SetDeadline(time.Now().Add(51 * time.Second))
+	}
+	if lane == s.wait {
+		// Only the subscription ends on disconnect. The turn belongs to
+		// the provider daemon, independent of every observer.
+		disconnected := make(chan struct{})
+		q.disconnected = disconnected
+		go func() {
+			var buf [1]byte
+			conn.Read(buf[:])
+			close(disconnected)
 		}()
 	}
+	json.NewEncoder(conn).Encode(s.manager.handle(q))
 }

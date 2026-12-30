@@ -9,6 +9,13 @@
         let
           pkgs = import nixpkgs { inherit system; };
           node = pkgs.nodejs_24;
+          html = pkgs.runCommand "mimori-html" {
+            nativeBuildInputs = [ pkgs.swift ];
+            buildInputs = [ pkgs.apple-sdk_26 ];
+          } ''
+            export HOME="$TMPDIR"
+            swiftc -O -target arm64-apple-macosx26.0 -L${pkgs.swift}/lib ${./html}/main.swift -o "$out"
+          '';
           voice = pkgs.runCommand "mimori-voice" {
             nativeBuildInputs = [ pkgs.swift ];
             buildInputs = [ pkgs.apple-sdk_26 ];
@@ -23,26 +30,28 @@
             version = "0.3.358";
             src = ./providers/claude;
             nodejs = node;
-            npmDepsHash = "sha256-WLtB+pjdPePfoxsYWYIUHYvv9AnmNOntCeHEJTSJmIs=";
+            npmDepsHash = "sha256-kD6JQR0w2NGv1NpSvzHRzO9Ox+7hvPHzWu5jZUZDWdo=";
             npmFlags = [ "--ignore-scripts" ];
             dontNpmBuild = true;
             installPhase = ''
               mkdir -p "$out"
-              cp -R node_modules bedrock.js bridge.js models.js package.json "$out/"
+              cp -R node_modules bedrock.js bridge.js models.js tasks.js package.json "$out/"
             '';
           };
           runtime = pkgs.buildGoModule {
             pname = "mimori-goda";
             version = "2.0.0-dev";
             src = self;
-            vendorHash = "sha256-AMbFRn2nKjOwn9gBFnQS05uGnsFkU8ziU0IPFJ71rFY=";
+            vendorHash = "sha256-qY1/fehGOkZH4tQzRNkT8IeFnJgefxRR7fuUBc/aqN8=";
             subPackages = [ "cmd/mimori-goda" "cmd/mimori" ];
+            nativeCheckInputs = [ pkgs.git ];
             passthru.hasWork = true;
             meta.mainProgram = "mimori-goda";
             ldflags = [
               "-X github.com/ttak0422/mimori/v2/internal/runtime.node=${node}/bin/node"
               "-X github.com/ttak0422/mimori/v2/internal/runtime.bridge=${claude}/bridge.js"
-            ];
+            ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin
+              "-X github.com/ttak0422/mimori/v2/internal/artifact.Viewer=${html}";
             checkPhase = "go test ./...";
           };
         in {
@@ -57,6 +66,7 @@
             cp -R ${./lua} "$out/lua"
             ${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
               mkdir -p "$out/libexec"
+              ln -s ${html} "$out/libexec/mimori-html"
               ln -s ${voice} "$out/libexec/mimori-voice"
             ''}
           '';
@@ -81,6 +91,11 @@
             nativeBuildInputs = [ pkgs.python3 pkgs.neovim-unwrapped pkgs.git ];
           } ''
             nvim -u NONE -i NONE -n --headless -l ${./tests/editor.lua} ${packages.neovim}
+            nvim -u NONE -i NONE -n --headless -l ${./tests/board.lua} ${packages.neovim} ${packages.default}/bin/mimori
+            nvim -u NONE -i NONE -n --headless -l ${./tests/verification.lua} ${packages.neovim} ${packages.default}/bin/mimori
+            nvim -u NONE -i NONE -n --headless -l ${./tests/dashboard.lua} ${packages.neovim} ${packages.default}/bin/mimori
+            nvim -u NONE -i NONE -n --headless -l ${./tests/agents.lua} ${packages.neovim} ${packages.default}/bin/mimori
+            nvim -u NONE -i NONE -n --headless -l ${./tests/board_screen.lua} ${packages.neovim}
             nvim -u NONE -i NONE -n --headless -l ${./tests/panel.lua} ${packages.neovim}
             nvim -u NONE -i NONE -n --headless -l ${./tests/reply_history.lua} ${packages.neovim}
             nvim -u NONE -i NONE -n --headless -l ${./tests/changes.lua} ${packages.neovim}

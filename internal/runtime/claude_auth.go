@@ -21,7 +21,7 @@ func claudeCLI() (string, error) {
 // New threads use the local Claude Code installation. The two older
 // providers keep their original account boundaries for resume only.
 func (r *run) claudeEnvironment() (environment []string, binary, model string, err error) {
-	switch r.provider {
+	switch r.driver() {
 	case "claude-code":
 		binary, err = claudeCLI()
 		// A nil Cmd.Env inherits the daemon's environment. Claude Code owns
