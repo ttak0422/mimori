@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -89,7 +90,11 @@ func Call(q Request) (Response, error) {
 		if err != nil {
 			return result, err
 		}
-		cmd := exec.Command(exe, "serve", dir, q.Provider)
+		command := "serve"
+		if q.Op == "load-history" {
+			command = "serve-history"
+		}
+		cmd := exec.Command(exe, command, dir, q.Provider)
 		cmd.Dir = "/"
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if err := cmd.Start(); err != nil {
@@ -125,6 +130,16 @@ func Call(q Request) (Response, error) {
 
 func Serve(dir, provider string) error { return ServeWith(dir, provider, nil) }
 func ServeWith(dir, provider string, app Application) error {
+	return serve(dir, provider, app, false)
+}
+
+// Opening an old conversation needs the daemon's single-writer lock for
+// caching, but must not dispatch pending work in this or any other thread.
+func ServeForHistory(dir, provider string, app Application) error {
+	return serve(dir, provider, app, true)
+}
+
+func serve(dir, provider string, app Application, forHistory bool) error {
 	dir, path, err := endpoint(dir, provider, true)
 	if err != nil {
 		return err
@@ -141,7 +156,12 @@ func ServeWith(dir, provider string, app Application) error {
 	defer m.close()
 	m.application = app
 	m.clearStaleSecrets()
-	m.recoverAccepted()
+	server := newSocketServer(m)
+	if forHistory {
+		server.beforeWrite = sync.OnceFunc(m.recoverAccepted)
+	} else {
+		m.recoverAccepted()
+	}
 	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -178,7 +198,6 @@ func ServeWith(dir, provider string, app Application) error {
 		case <-done:
 		}
 	}()
-	server := newSocketServer(m)
 	for {
 		listener.SetDeadline(time.Now().Add(30 * time.Minute))
 		conn, err := listener.Accept()
@@ -216,6 +235,7 @@ func ServeWith(dir, provider string, app Application) error {
 // even while editors are blocked reading large histories or waiting for turns.
 type socketServer struct {
 	manager                                     *manager
+	beforeWrite                                 func()
 	open, wait, detail, summary, control, other chan struct{}
 }
 
@@ -292,6 +312,9 @@ func (s *socketServer) serve(conn net.Conn) {
 			conn.Read(buf[:])
 			close(disconnected)
 		}()
+	}
+	if s.beforeWrite != nil && q.Op != "load-history" && !readOnly(q) {
+		s.beforeWrite()
 	}
 	json.NewEncoder(conn).Encode(s.manager.handle(q))
 }

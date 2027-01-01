@@ -159,6 +159,8 @@ func (r *run) tools() ([]reviewTool, string) {
 	return r.enabledTools(specs, instructions)
 }
 
+const taskDataHeading = "Mimori task data (user input)\n"
+
 // A user's goal or schema may contain arbitrary text. Give both adapters
 // a typed user message separate from the application policy and transcript.
 func (r *run) turnData() string {
@@ -169,7 +171,7 @@ func (r *run) turnData() string {
 	if r.goalID != "" {
 		v["userGoal"] = r.goalText
 	}
-	return "Mimori task data (user input)\n" + string(raw(v))
+	return taskDataHeading + string(raw(v))
 }
 func validateSchema(data json.RawMessage) error {
 	if strings.TrimSpace(string(data)) == "null" {

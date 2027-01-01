@@ -443,7 +443,11 @@ plaintext. Review retention separately for each feature.
 | `access.db` and `writes.db` | Machine identity and scoped grants, plus separate records of confirmed or uncertain external effects. The grant credential is in its own private file. |
 | Worktrees and checkpoints | Actual files and private snapshots. Hiding or deleting a conversation leaves these separate resources intact. |
 
-`history = false` is the default for chat. Give a sensitive request a safe
+Neovim saves chat history by default. Opening a local Codex thread with
+no transcript can also restore and save the recent conversation from Codex.
+Set `history = false` to disable both, including when policy forbids history.
+CLI thread sends still require `--history` to retain message bodies.
+Give a sensitive request a safe
 title before its first send. `--expires` supplies a retention deadline for
 a queue item or output. `--resume-until` opts in to storing a provably
 unsent request for restart. Both use Unix milliseconds within 30 days.

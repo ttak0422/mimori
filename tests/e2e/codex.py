@@ -42,6 +42,21 @@ for line in sys.stdin:
     if method == "initialize":
         record(method)
         send(id=ticket, result={})
+    elif method == "thread/read":
+        assert params == {"threadId": "prior"}
+        record(method)
+        if not (home / "retry").exists():
+            send(id=ticket, error={"code": -1, "message": "private-error"})
+        else:
+            send(id=ticket, result={"thread": {"id": "prior", "cwd": str(Path.cwd())}})
+    elif method == "thread/turns/list":
+        assert params["threadId"] == "prior" and params["itemsView"] == "full"
+        record(method)
+        send(id=ticket, result={"data": [{"itemsView": "full", "items": [
+            {"type": "userMessage", "content": [{"type": "text", "text": "過去の質問"}]},
+            {"type": "commandExecution", "aggregatedOutput": "private-output"},
+            {"type": "agentMessage", "text": "過去の回答"},
+        ]}]})
     elif method == "model/list":
         record(method)
         send(id=ticket, result={"data": [

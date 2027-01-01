@@ -69,6 +69,9 @@ func run(args []string, out io.Writer) error {
 	if len(args) == 3 && args[0] == "serve" {
 		return rt.ServeWith(args[1], args[2], application.Operations())
 	}
+	if len(args) == 3 && args[0] == "serve-history" {
+		return rt.ServeForHistory(args[1], args[2], application.Operations())
+	}
 	if len(args) > 0 && (args[0] == "link" || args[0] == "watch") {
 		return watchCommand(args, os.Stdin, out)
 	}

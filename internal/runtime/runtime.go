@@ -49,6 +49,7 @@ type Response struct {
 	Efforts                  map[string][]string `json:",omitempty"`
 	Threads                  []Summary
 	ID, Text, Error, Warning string
+	HistoryState             string `json:",omitempty"`
 	Draft                    string `json:",omitempty"`
 	Pending                  []Approval
 	Queue                    []QueuedPrompt `json:",omitempty"`
@@ -97,7 +98,7 @@ type Summary struct {
 	CanSteer                                                                          bool `json:",omitempty"`
 }
 
-// Only explicitly opted-in chat is written. The wire Summary never carries it.
+// The wire Summary never carries conversation text or retention settings.
 type storedThread struct {
 	CodexOutput  bool            `json:",omitempty"`
 	RetiredTasks map[string]bool `json:",omitempty"`
@@ -113,8 +114,9 @@ type storedThread struct {
 	Outputs      []Contract      `json:",omitempty"`
 	Output       *Contract       `json:",omitempty"`
 	Summary
-	CwdID      string `json:",omitempty"`
-	Transcript string `json:",omitempty"`
+	NoHistoryImport bool   `json:",omitempty"`
+	CwdID           string `json:",omitempty"`
+	Transcript      string `json:",omitempty"`
 }
 type session struct {
 	retiredTasks map[string]bool
@@ -134,6 +136,9 @@ type session struct {
 	output       *Contract
 	promoting    string
 	Summary
+	noHistoryImport bool
+	historyState    string
+
 	cwdID          string
 	text, recorded transcript
 	failedDraft    string
@@ -164,6 +169,7 @@ type manager struct {
 	ledger                  *orchestration.Coordinator
 	reviewWarning           string
 	codexServers            codexPool
+	historyReads            map[*session]context.CancelFunc
 	turns                   sync.WaitGroup
 	event                   chan struct{}
 	idleDuration            time.Duration
@@ -196,6 +202,9 @@ func (m *manager) close() {
 	m.Lock()
 	m.closed = true
 	m.signal()
+	for _, cancel := range m.historyReads {
+		cancel()
+	}
 	for _, s := range m.threads {
 		if s.goalTimer != nil {
 			s.goalTimer.Stop()
@@ -278,7 +287,8 @@ func loadThreads(dir, provider string, recoverReviews bool) (*manager, error) {
 		}
 		sess := &session{retiredTasks: s.RetiredTasks, titles: s.Titles, manual: s.Manual, outbox: s.Outbox, runs: s.Runs, receipts: s.Receipts, output: s.Output, outputs: s.Outputs,
 			Summary: s.Summary, cwdID: s.CwdID, codexPlan: s.Plan, codexOutput: s.CodexOutput,
-			text: transcript{restored: s.Transcript}, recorded: transcript{restored: s.Transcript},
+			noHistoryImport: s.NoHistoryImport,
+			text:            transcript{restored: s.Transcript}, recorded: transcript{restored: s.Transcript},
 		}
 		sess.goal = s.Objective
 		if sess.goal != nil {
@@ -515,6 +525,11 @@ func (m *manager) handle(q Request) (out Response) {
 	}
 	switch q.Op {
 	case "list":
+	case "load-history":
+		if s == nil || !q.History || q.Scope != nil || q.ExternalGrant != "" || q.Remote {
+			return Response{Error: "history loading requires a local conversation"}
+		}
+		m.loadHistory(s, codexHistory)
 	case "queue", "unqueue", "resume-queue", "steer", "steer-queued":
 		if s == nil {
 			return Response{Error: "select a thread"}
@@ -584,6 +599,8 @@ func (m *manager) handle(q Request) (out Response) {
 				next.codexPlan = s.Plan
 			}
 			s = next
+		} else if m.historyReads[s] != nil {
+			return Response{Error: "Codex history is loading. Draft retained. Send again when loading finishes."}
 		} else if len(s.queue) > 0 {
 			return Response{Error: "resume or clear the queue before sending"}
 		}
@@ -696,6 +713,9 @@ func (m *manager) handle(q Request) (out Response) {
 	if s != nil {
 		out.ID = s.ID
 		out.Text = s.text.String()
+		if q.Scope == nil && s.canLoadHistory(m.provider) {
+			out.HistoryState = cmp.Or(s.historyState, "available")
+		}
 		out.Figures = s.figureList("")
 		out.Draft = s.failedDraft
 		out.Queue = slices.Clone(s.queue)
@@ -900,8 +920,13 @@ func (m *manager) startBound(s *session, q Request, forkFrom string, k turn.Key,
 		s.outbox = &Unsent{Run: k.Turn, Prompt: q.Prompt, Saved: q.History, Until: q.ResumeUntil}
 	}
 	s.beginRecord(q, k, origin)
+	// A later editor with history enabled must not import a private turn
+	// from the provider after the daemon forgets its in-memory transcript.
+	previousNoImport := s.noHistoryImport
+	s.noHistoryImport = previousNoImport || !q.History
 	m.threads[s.ID] = s
 	if err = m.save(); err != nil {
+		s.noHistoryImport = previousNoImport
 		s.outbox, s.goal, s.outputs = oldOutbox, oldGoal, s.outputs[:oldContracts]
 		s.runs, s.receipts, s.output = s.runs[:oldCount], s.receipts[:oldReceipts], oldOutput
 		if creating {

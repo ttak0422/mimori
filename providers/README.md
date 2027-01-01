@@ -13,6 +13,15 @@ Mimori never replays a partially delivered message or decision. Explicit
 follow-ups wait in the daemon's [queue](../internal/runtime/queue.go).
 Only a successfully completed turn advances it automatically.
 
+With editor history enabled (the default), opening an idle local Codex
+conversation that lacks a transcript can start a separate app server.
+Mimori verifies the native thread ID and working directory with
+`thread/read`, then reads recent messages with `thread/turns/list`. The
+[reader](../internal/runtime/codex_history_reader.go) extracts user and
+assistant text, skips tool events and closes its process. This lookup
+does not issue `thread/resume` or `turn/start`. Dashboard reads and
+background polls never initiate it.
+
 ## Independent reviews
 
 Codex and Claude Code receive the same short Markdown guidance independently

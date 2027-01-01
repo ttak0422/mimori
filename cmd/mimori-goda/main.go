@@ -60,8 +60,12 @@ func request(ctx context.Context, h sdk.Host, args []any) (any, error) {
 
 func main() {
 	syscall.Umask(0077)
-	if len(os.Args) == 4 && os.Args[1] == "serve" {
-		if err := rt.ServeWith(os.Args[2], os.Args[3], application.Operations()); err != nil {
+	if len(os.Args) == 4 && (os.Args[1] == "serve" || os.Args[1] == "serve-history") {
+		serve := rt.ServeWith
+		if os.Args[1] == "serve-history" {
+			serve = rt.ServeForHistory
+		}
+		if err := serve(os.Args[2], os.Args[3], application.Operations()); err != nil {
 			log.Fatal(err)
 		}
 		return

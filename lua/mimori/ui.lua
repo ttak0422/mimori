@@ -203,6 +203,10 @@ function M.refresh()
   elseif work and work.buf == api.nvim_get_current_buf() then
     M.work(work.project)
   else
+    local chat = chats[vim.b.mimori_thread]
+    if chat then
+      chat.fetch_history = opts.history
+    end
     status.refresh()
   end
 end
@@ -451,12 +455,22 @@ local function draw_chat(c)
         marks[i] = "MimoriRole"
       end
     end
+  elseif not c.data then
+    table.insert(lines, "Loading conversation…")
+  elseif c.error then
+    -- The request error above already explains why there is no text.
+  elseif d.HistoryState == "loading" then
+    table.insert(lines, "Loading Codex history…")
+  elseif d.HistoryState == "unavailable" then
+    table.insert(lines, "Could not load Codex history. Use :MimoriRefresh to retry.")
+  elseif d.HistoryState == "empty" then
+    table.insert(lines, "No messages found in the saved Codex session.")
   elseif row and row.reviewer and row.run == "" then
     table.insert(lines, "No review transcript saved.")
   elseif row and row.parent and not row.delegated and row.run == "" and not row.resumable then
     table.insert(lines, "No BTW session to resume. Reply to retry from the parent.")
   elseif row and row.run == "" then
-    table.insert(lines, "No transcript saved. Reply to resume the harness session.")
+    table.insert(lines, "No conversation history saved in Mimori.")
   end
   if c.activity and c.activity ~= "" then
     table.insert(lines, clean(c.activity))
@@ -572,6 +586,7 @@ function M.detail(ref, response)
   end
   local data = {
     Text = response.Text,
+    HistoryState = opts.history and response.HistoryState or nil,
     Figures = response.Figures,
     Pending = response.Pending,
     Error = response.Error,
@@ -582,6 +597,18 @@ function M.detail(ref, response)
   }
   if (response.Error or "") ~= "" then
     data.Text = c.data and c.data.Text
+  end
+  -- Only an explicit open or refresh can start a lookup. Polls just
+  -- observe the result, including when an earlier attempt failed.
+  local fetch = c.fetch_history
+  c.fetch_history = nil
+  if
+    fetch
+    and (data.HistoryState == "available" or data.HistoryState == "unavailable" or data.HistoryState == "empty")
+    and (visible(c.buf) or panel_reply(c.ref))
+  then
+    status.request(ref, { Op = "load-history", History = true })
+    return
   end
   if
     vim.deep_equal(c.data, data)
@@ -1005,6 +1032,7 @@ local function open_chat(ref, sent)
   if sent then
     show_latest(win, c.buf)
   end
+  c.fetch_history = not sent and opts.history
   sync()
   status.request(c.ref, { Op = "list" })
 end
@@ -1798,6 +1826,7 @@ compose = function(ref, profile, text, cwd, options)
       local chat = chat_for(ref)
       draw_chat(chat)
       if not chat.data then
+        chat.fetch_history = opts.history
         status.request(ref, { Op = "list" })
       end
     end

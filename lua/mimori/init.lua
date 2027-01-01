@@ -48,7 +48,7 @@ function M.setup(config)
     split = "tab",
     interval = 600,
     notify = true,
-    history = false,
+    history = true,
     keys = {},
   }, config or {})
   assert(vim.tbl_contains({ "tab", "below", "above", "left", "right" }, opts.split), "invalid mimori split")
@@ -58,6 +58,7 @@ function M.setup(config)
     end
   end
   assert(type(opts.interval) == "number" and opts.interval >= 100, "mimori interval must be at least 100 ms")
+  assert(type(opts.history) == "boolean", "expected a boolean history option")
   assert(opts.reviews == nil or type(opts.reviews) == "boolean", "expected a boolean reviews option")
   local ctx = opts.context or {}
   assert(type(ctx) == "table", "expected Mimori context options")

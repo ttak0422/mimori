@@ -7,18 +7,21 @@ import (
 	"time"
 )
 
-// An explicit picker request gets a short-lived, independent connection.
-// Never touch the leases, turns or environment of a running thread.
-func codexModels(ctx context.Context, cwd string) ([]modelInfo, error) {
+type codexRead func(method string, params fields, result any) error
+
+// Explicit reads use an independent, short-lived connection. Never bind or
+// resume a thread, or touch the leases of any live turns.
+func withCodexReader[T any](ctx context.Context, cwd string, read func(codexRead) (T, error)) (T, error) {
+	var zero T
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return zero, err
 	}
 	var pool codexPool
 	c, err := pool.acquire(cwd, "")
 	if err != nil {
-		return nil, err
+		return zero, err
 	}
 	// Close interrupts a blocked pipe even during initialization. Its sync.Once
 	// also makes the caller wait until the temporary process has been reaped.
@@ -28,20 +31,46 @@ func codexModels(ctx context.Context, cwd string) ([]modelInfo, error) {
 	defer stop()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return zero, ctx.Err()
 	case <-c.ctx.Done():
-		return nil, errors.New("Codex initialization failed")
+		return zero, errors.New("Codex initialization failed")
 	case <-c.ready:
 	}
 
+	return read(func(method string, params fields, result any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := c.request(method, method, params); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.ctx.Done():
+			return errors.New("Codex disconnected during " + method)
+		case f := <-c.frames:
+			if f.Error != nil {
+				return errors.New("Codex rejected " + method)
+			}
+			if json.Unmarshal(f.Result, result) != nil {
+				return errors.New("invalid Codex response to " + method)
+			}
+			return nil
+		}
+	})
+}
+
+func codexModels(ctx context.Context, cwd string) ([]modelInfo, error) {
+	return withCodexReader(ctx, cwd, readCodexModels)
+}
+
+func readCodexModels(read codexRead) ([]modelInfo, error) {
 	models := []modelInfo{}
 	seen := map[string]bool{}
 	cursors := map[string]bool{}
 	params := fields{}
 	for {
-		if err := c.request("models", "model/list", params); err != nil {
-			return nil, err
-		}
 		var page struct {
 			Data []struct {
 				Model                     string
@@ -50,18 +79,11 @@ func codexModels(ctx context.Context, cwd string) ([]modelInfo, error) {
 			}
 			NextCursor string
 		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-c.ctx.Done():
-			return nil, errors.New("Codex disconnected while listing models")
-		case f := <-c.frames:
-			if f.Error != nil {
-				return nil, errors.New("Codex rejected model/list")
-			}
-			if json.Unmarshal(f.Result, &page) != nil || page.Data == nil {
-				return nil, errors.New("invalid Codex model list")
-			}
+		if err := read("model/list", params, &page); err != nil {
+			return nil, err
+		}
+		if page.Data == nil {
+			return nil, errors.New("invalid Codex model list")
 		}
 		for _, v := range page.Data {
 			if v.Hidden || seen[v.Model] {

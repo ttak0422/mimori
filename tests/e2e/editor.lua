@@ -28,11 +28,14 @@ vim.fn.confirm = function(message, options)
   end
   return 1
 end
-mimori.setup({
-  binary = env.MIMORI_TEST_HOST,
-  history = not reviewing,
-  reviews = reviewing or nil,
-})
+local config = { binary = env.MIMORI_TEST_HOST }
+if reviewing then
+  config.history = false
+  config.reviews = true
+elseif step == "disabled" then
+  config.history = false
+end
+mimori.setup(config)
 
 local function text()
   return table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
@@ -149,6 +152,34 @@ elseif env.MIMORI_TEST_CLI and step == "approve" then
   end)
   assert(#result == 1 and result[1].tasks[1].done and result[1].title == "進捗", vim.inspect(result))
   assert(result[1].checks["2"].latest.result == "pass" and not result[1].tasks[2].done)
+end
+
+if step == "disabled" or step == "import" or step == "cached" then
+  vim.cmd("Mimori")
+  await("previous conversation in list", function()
+    return thread() and vim.fn.search("Old conversation", "cw") > 0
+  end)
+  if step ~= "cached" then
+    assert(#vim.fn.readfile(env.HOME .. "/events") == 0, "list started Codex")
+  end
+  mimori.open(thread().ref)
+  if step == "disabled" then
+    chat("completed", "No conversation history saved")
+    return
+  end
+  if step == "import" then
+    chat("completed", "Could not load Codex history")
+    assert(not text():find("private-", 1, true))
+    -- Background polling must not start another process after a failure.
+    mimori.refresh()
+    vim.fn.writefile({}, env.HOME .. "/retry")
+    vim.cmd("MimoriRefresh")
+  end
+  chat("completed", "過去の回答")
+  assert(text():find("You\n過去の質問\n\ncodex\n過去の回答", 1, true))
+  assert(not text():find("private-", 1, true) and not vim.inspect(status.snapshot()):find("過去", 1, true))
+  assert(thread().unread and thread().updated == 10 and thread().run == "")
+  return
 end
 
 local saved = env.HOME .. "/thread-id"

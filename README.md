@@ -38,7 +38,7 @@ require("mimori").setup({
   binary = checkout .. "/result-mimori/bin/mimori-goda",
   state_dir = vim.fs.joinpath(vim.env.HOME, ".local/state/mimori-v2/personal"),
   split = "tab",
-  history = false,
+  history = true,
   notify = true,
 })
 ```
@@ -604,7 +604,7 @@ one thread, run and request. Mimori never replays it automatically.
 The daemon checks the device and inode of the working directory before
 resuming a thread, approving a request or answering a question. If the
 directory was moved aside and replaced, restore it or start a new thread.
-Older indexes acquire this identity on first resume.
+Older indexes acquire this identity on first resume or history recovery.
 
 The first delegated review creates `orchestration.db` in the private state
 directory. It holds request fingerprints, IDs, model settings, progress
@@ -615,19 +615,30 @@ Review transcripts follow the initiating turn's history setting below.
 
 The first write to a legacy thread index creates `threads.v1.json` and
 atomically installs the versioned `threads.json`. Stop older daemons before
-upgrading. A backup may contain opted-in history. Treat both files as private.
+upgrading. A backup may contain conversation history. Treat both files as private.
 Work, workflow runs, access grants and publication receipts have separate
 stores. Read the [retention and recovery guide](docs/orchestration.md#retention-and-recovery)
 before enabling scheduled work or moving a conversation.
 
 The private `threads.json` includes titles, working directories, native
-session IDs, activity timestamps, results and flags. The daemon keeps a bounded
-recent transcript (up to 128 KiB per thread). By default the text disappears
-when the daemon exits. Set `history = true` to include text from turns sent
-by this editor in the index. A correction is recorded only if both the
-original turn and the correction opted in. This can include code, commands and tool output.
-Stored text is plaintext, shared with all clients using that directory.
-Turning the option off does not erase previously recorded turns. Question
+session IDs, activity timestamps, results and flags. **Neovim saves conversation
+history by default.** The index includes a recent transcript (up to 128 KiB
+per thread) and separate bounded run records. These can include code, commands
+and tool output. Stored text is plaintext, shared with all clients using that
+directory. Open a conversation to read it without sending a message.
+
+If a local Codex conversation has a session ID but no transcript, opening it
+can start a short-lived Codex app server to read the saved conversation.
+Mimori saves the recovered user and assistant text for later opens. It reads
+up to 100 recent turns within the transcript limit. This does not resume the
+session or start a turn. Side chats, delegated tasks and reviews are excluded.
+If loading fails, use `:MimoriRefresh` in the conversation to retry.
+
+Set `history = false` to skip Codex history recovery and keep new turns from
+this editor in memory only. A private turn also prevents automatic imports
+from that thread on later opens. The option does not erase prior records or
+control a provider's own storage. Corrections are saved only when both the
+original turn and the correction have history enabled. Question
 answers are sent directly to the provider. Free-text answers use a temporary
 buffer and stay out of Neovim's input history. Press Enter to submit or
 Escape to leave the question pending. A provider may repeat sensitive

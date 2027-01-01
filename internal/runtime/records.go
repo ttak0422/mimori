@@ -254,6 +254,7 @@ func (s *session) persistent() storedThread {
 	row := s.Summary
 	row.Activity = ""
 	st := storedThread{CodexOutput: s.Native != "" && s.codexOutput, RetiredTasks: s.retiredTasks, Titles: s.titles, Objective: s.goal.clone(), Jobs: s.backgroundRows(true), Manual: s.manual, Summary: row, CwdID: s.cwdID, Transcript: s.recorded.String(), Receipts: s.receipts, Outbox: s.outbox}
+	st.NoHistoryImport = s.noHistoryImport
 	for _, ev := range s.runs {
 		if !ev.Saved {
 			ev.Input, ev.Answer, ev.Failure, ev.Activities = "", "", "", nil

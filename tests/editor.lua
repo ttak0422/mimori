@@ -68,6 +68,7 @@ local opts = {
   state_dir = root,
   interval = 100,
 }
+assert(not pcall(mimori.setup, { history = "false" }))
 mimori.setup(opts)
 mimori.setup(opts)
 assert(not pcall(mimori.setup, { state_dir = root .. "-other" }))

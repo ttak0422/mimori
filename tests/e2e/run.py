@@ -2,6 +2,7 @@
 import argparse
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -49,12 +50,12 @@ def stop_daemon(home):
         endpoint.parent.rmdir()
 
 
-def check(home, args, review=False):
+def check(home, args, scenario):
     (home / "project").mkdir()
     (home / "bin").mkdir()
     (home / "alias").symlink_to(home / "state", target_is_directory=True)
     codex = home / "bin/codex"
-    fixture = "review.py" if review else "codex.py"
+    fixture = "review.py" if scenario == "review" else "codex.py"
     codex.write_text(f"#!{sys.executable}\n" + (here / fixture).read_text())
     codex.chmod(0o700)
     nvim = shutil.which("nvim")
@@ -75,7 +76,35 @@ def check(home, args, review=False):
         events = (home / "events").read_text().splitlines()
         assert events == expected, (step, events)
 
-    if review:
+    if scenario == "history":
+        # A saved native ID with no local transcript, as in the original index.
+        profile = home / "state/codex"
+        profile.mkdir(parents=True, mode=0o700)
+        profile.parent.chmod(0o700)
+        index = profile / "threads.json"
+        cwd = str(home / "project")
+        old = dict(ID="old", Title="Old conversation", Cwd=cwd, Native="prior",
+                   Status="completed", Updated=10, Unread=True)
+        # Starting a daemon just to cache history must not replay unsent work.
+        pending = dict(ID="side", ParentID="old", Title="Side chat", Cwd=cwd, Native="branch",
+                       Status="running", Run="later", Runs=[dict(ID="later", Phase="accepted")],
+                       Outbox=dict(Run="later", Prompt="do not send", Until=int(time.time() * 1000) + 60000))
+        index.write_text(json.dumps([old, pending]))
+        index.chmod(0o600)
+        (home / "events").touch()
+        read = ["spawn", "initialize", "thread/read"]
+        events = read + read + ["thread/turns/list"]
+        try:
+            editor("disabled", [])
+            editor("import", events)
+            stop_daemon(home)
+            assert "private-" not in index.read_text()
+            assert any(t.get("Outbox", {}).get("Run") == "later" for t in json.loads(index.read_text())["Threads"])
+            editor("cached", events)
+        finally:
+            stop_daemon(home)
+        return
+    if scenario == "review":
         started = ["spawn", "request", "reviewer"]
         done = started + ["answered", "continued"]
         try:
@@ -117,7 +146,7 @@ if __name__ == "__main__":
     parser.add_argument("--with-claude", action="store_true", help="exercise a host built with the Claude SDK")
     parser.add_argument("--work-cli", type=Path, help="test work snapshots with this mimori executable")
     args = parser.parse_args()
-    for review in (False, True):
+    for scenario in ("chat", "review", "history"):
         with tempfile.TemporaryDirectory() as tmp:
-            check(Path(tmp).resolve(), args, review)
+            check(Path(tmp).resolve(), args, scenario)
     print("Goda harness selection, approval, reconnect, question, process reuse, steer, history, resume, interrupt and review passed")

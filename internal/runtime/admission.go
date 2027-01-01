@@ -22,6 +22,9 @@ type Unsent struct {
 func (m *manager) recoverAccepted() {
 	m.Lock()
 	defer m.Unlock()
+	if m.closed {
+		return
+	}
 	now := time.Now().UnixMilli()
 	changed := false
 	for _, s := range m.threads {
