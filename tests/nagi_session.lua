@@ -6,6 +6,7 @@ vim.g.nagi = true
 _G.nagi = { g = { markdown_auto = true } }
 local api, fn = vim.api, vim.fn
 local paths, mermaids, released, native_html = {}, {}, {}, {}
+local attached = {}
 local delayed
 local notify = vim.rpcnotify
 vim.rpcnotify = function(channel, method, ...)
@@ -40,6 +41,9 @@ vim.rpcnotify = function(channel, method, ...)
     vim.schedule(function()
       nagi._preview_ready(id, 640, 210)
     end)
+  elseif method == "nagi_preview_html" then
+    assert(not released[id])
+    table.insert(attached, { ... })
   elseif method == "nagi_preview_release" then
     released[id] = true
   elseif method == "nagi_preview_cache" then
@@ -51,6 +55,7 @@ vim.rpcnotify = function(channel, method, ...)
 end
 require("nagi.markdown").setup(nil, nagi.g)
 local inline = type(nagi.render) == "function"
+local interactive = type(require("nagi.preview").attach_html) == "function"
 local root = fn.tempname()
 fn.mkdir(root, "p", 448)
 fn["goda#register"] = function() end
@@ -88,11 +93,14 @@ require("mimori.client").request = function(profile, req, done)
   })
 end
 local cli = require("mimori.context.client")
-local counts = { figure = 0, html = 0 }
+local counts = { figure = 0, html = 0, document = 0 }
+local document_ready
+local document =
+  '<!doctype html><html><head></head><body><input type="range" id="x"><output for="x"></output></body></html>'
 local png = vim.base64.encode("\137PNG\r\n\26\n")
 cli.run = function(args, _, done, input)
   if args[1] == "thread" then
-    assert(vim.deep_equal(args, {
+    local request = {
       "thread",
       "artifact",
       "--state-dir",
@@ -105,9 +113,13 @@ cli.run = function(args, _, done, input)
       "run",
       "--decision",
       "fig",
-      "--field",
-      "preview",
-    }))
+    }
+    if vim.deep_equal(args, request) then
+      counts.document = counts.document + 1
+      document_ready = done
+      return
+    end
+    assert(vim.deep_equal(args, vim.list_extend(request, { "--field", "preview" })))
     counts.figure = counts.figure + 1
     vim.schedule(function()
       done({ Figures = { { Run = "run", ID = "fig", Attached = true, PNG = png } } })
@@ -176,6 +188,26 @@ assert(vim.wo[win].conceallevel == 2 and #marks("nagi.markdown") > 0)
 assert(#mermaids == 1 and mermaids[1]:find("開始", 1, true) and #paths == (inline and 1 or 2))
 assert(vim.deep_equal(api.nvim_buf_get_lines(chat, 0, 18, false), vim.split(text, "\n", { plain = true })))
 assert(api.nvim_buf_get_lines(chat, 19, 20, false)[1]:find(figure.Title, 1, true))
+local figure_mark = vim.iter(marks("mimori.html")):find(function(m)
+  return m[2] == 20 and m[4].virt_text
+end)
+local figure_token = tonumber(figure_mark[4].virt_text[1][1]:match("^%d+"))
+assert(figure_token)
+-- The figure is anchored on a synthetic blank row. A selection must not
+-- reveal an empty line while waiting for WebKit or using an older Nagi.
+vim.cmd("normal! 21GV")
+vim.cmd("redraw!")
+local pos = fn.screenpos(win, 21, 1)
+assert(api.nvim_get_mode().mode == "V")
+assert(fn.screenstring(pos.row, pos.col) == tostring(figure_token):sub(1, 1), "selection removed the figure")
+vim.cmd("normal! \27")
+if interactive then
+  assert(counts.document == 1 and #attached == 0)
+  document_ready({ Figures = { { Run = "run", ID = "fig", Attached = true, Document = { html = document } } } })
+  assert(vim.deep_equal(attached, { { figure_token, document, 920 } }))
+else
+  assert(counts.document == 0)
+end
 local host = vim.treesitter.highlighter.active[chat]
 local overlay = marks("mimori.html")[1][4]
 local anchor = 16
@@ -207,6 +239,7 @@ text = text .. "\n\nYou\n次\n\ncodex\n~~~html\n<div>delayed</div>"
 mimori.refresh()
 assert(api.nvim_get_current_win() == home and drawn())
 assert(counts.figure == 1 and counts.html + #native_html == 1 and #mermaids == 1)
+assert(counts.document == (interactive and 1 or 0))
 assert(api.nvim_buf_get_lines(chat, 19, 20, false)[1]:find(figure.Title, 1, true))
 text = text .. "\n~~~"
 mimori.refresh()
@@ -216,6 +249,28 @@ mimori.refresh()
 delayed({ png = png })
 assert(#paths == (inline and 1 or 2) and #marks("mimori.html") == 0 and #marks("nagi.preview") == 0)
 assert(vim.tbl_count(released) == (inline and 4 or 3))
+if interactive then
+  -- Keep the PNG if the CLI returns another turn's document. A request
+  -- that finishes after the figure disappears must not attach to a new item.
+  text, figures = "codex\nAnswer", { vim.tbl_extend("force", figure, { Line = 2 }) }
+  mimori.refresh()
+  assert(vim.wait(1000, function()
+    return counts.document == 2
+  end))
+  document_ready({ Figures = { { Run = "other", ID = "fig", Attached = true, Document = { html = document } } } })
+  assert(#attached == 1 and #marks("mimori.html") == 1)
+  figures = {}
+  mimori.refresh()
+  figures = { vim.tbl_extend("force", figure, { Line = 2 }) }
+  mimori.refresh()
+  assert(vim.wait(1000, function()
+    return counts.document == 3
+  end))
+  figures = {}
+  mimori.refresh()
+  document_ready({ Figures = { { Run = "run", ID = "fig", Attached = true, Document = { html = document } } } })
+  assert(#attached == 1 and #marks("mimori.html") == 0)
+end
 if inline then
   assert(vim.treesitter.highlighter.active[chat] == host)
   assert(#marks("nagi.inline.ranges") == 1 and #native_html == 2 and counts.html == 0)

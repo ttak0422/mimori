@@ -48,6 +48,15 @@ function M.figure(ref, figure, failed)
   end
 end
 
+-- Both the bitmap and the live document must match the selected attachment.
+local function checked_figure(result, f)
+  local figures = result and result.Figures
+  local item = type(figures) == "table" and #figures == 1 and figures[1]
+  if type(item) == "table" and item.ID == f.ID and item.Run == f.Run and item.Attached == true then
+    return item
+  end
+end
+
 -- Keep bitmaps off the ordered Goda connection and out of periodic polls.
 function M.preview(ref, block, done)
   local f = block.figure
@@ -59,8 +68,20 @@ function M.preview(ref, block, done)
   local args = artifact(ref, f)
   vim.list_extend(args, { "--field", "preview" })
   return M.run(args, nil, function(result)
-    local image = result and result.Figures and result.Figures[1]
-    done(image and image.ID == f.ID and image.Run == f.Run and image.Attached and image.PNG)
+    local image = checked_figure(result, f)
+    done(image and image.PNG)
+  end)
+end
+
+-- Fetch the same normalized document as --show, without opening a window.
+function M.figure_document(ref, f, done)
+  return M.run(artifact(ref, f), nil, function(result)
+    local item = checked_figure(result, f)
+    local html = item and type(item.Document) == "table" and item.Document.html
+    if type(html) ~= "string" or #html == 0 or #html > 160 * 1024 or html:find("%z") then
+      return done(nil)
+    end
+    done(html)
   end)
 end
 
