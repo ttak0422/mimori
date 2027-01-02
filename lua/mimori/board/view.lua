@@ -5,6 +5,7 @@ local context = require("mimori.context.view")
 local M = {}
 local size, fit = vim.fn.strdisplaywidth, status.truncate
 local muted, link = "MimoriMuted", "MimoriBoardLink"
+local recent_settled = 5
 
 local function age(updated, now)
   if updated == 0 then
@@ -32,7 +33,7 @@ function M.bar(groups, width, now, keys)
     add(style == "title" and " Mimori / Board " or " Board ", "MimoriBoardTitle")
     for _, section in ipairs(groups) do
       local kind, n = section.kind, #section.rows
-      if kind.id ~= "offline" or n > 0 then
+      if kind.id ~= "settled" and (kind.id ~= "offline" or n > 0) then
         local word = kind[style]
         if style == "icon" then
           add(" " .. word .. n, kind.hl)
@@ -164,6 +165,11 @@ function M.draw(v, width, now, shells)
     line, used = #lines, 0
     rows[line] = row
   end
+  local function item(row)
+    start(row)
+    positions[row.key] = line
+    table.insert(order, line)
+  end
   local function add(text, hl, limit)
     local room = math.min(width - used, limit or width)
     if text == "" or room <= 0 then
@@ -207,9 +213,7 @@ function M.draw(v, width, now, shells)
   local ref_width = width >= 105 and math.min(37, math.floor(width * 0.23)) or 0
   local function activity(row, kind)
     local e = row.entry
-    start(row)
-    positions[row.key] = line
-    table.insert(order, line)
+    item(row)
     add(" ● ", kind.hl)
     local left = used
     local stamp = age(row.thread.updated, now)
@@ -252,7 +256,7 @@ function M.draw(v, width, now, shells)
     end
     local title = t.review_parent_title or t.title
     title = status.relation(t) .. (t.plan and "Plan · " or "") .. title
-    local elapsed = age(t.updated, now)
+    local elapsed = age(row.settled_at or t.updated, now)
     local actual = t.actual_model ~= "" and t.actual_model or t.model
     local profile = (t.driver or t.ref.profile) .. (actual ~= "" and " · " .. actual or "")
     local primary, other, check, multiple = resources(row, v.checks)
@@ -275,9 +279,7 @@ function M.draw(v, width, now, shells)
     end
     local tag = badges(row, shells[row.key])
     local reason = row.reason
-    start(row)
-    positions[row.key] = line
-    table.insert(order, line)
+    item(row)
     add(t.pinned and " ★ " or " ● ", kind.hl)
     local left = used
     local right = width - size(elapsed) - 1
@@ -413,13 +415,29 @@ function M.draw(v, width, now, shells)
       add(" " .. kind.title:upper() .. "  " .. #section.rows .. "  ", kind.hl)
       add(("─"):rep(math.floor((width - used) / size("─"))), "MimoriBoardRule")
       table.insert(heads, line + 1)
-      for _, row in ipairs(section.rows) do
+      local extra = kind.id == "settled" and section.rows[recent_settled + 1]
+      local limit = extra and not v.settled_expanded and recent_settled or #section.rows
+      for i = 1, limit do
+        local row = section.rows[i]
         if row.entry then
           activity(row, kind)
         else
           thread(row, kind)
         end
         if v.help and v.help.key == row.key then
+          help()
+        end
+      end
+      if extra then
+        local toggle = { key = "@settled", group = kind.id, first_extra = extra.key }
+        item(toggle)
+        local label = v.settled_expanded and "Show less" or ("Show %d more"):format(#section.rows - limit)
+        add("   ")
+        add(label, link)
+        if v.open_hint and v.open_hint ~= "" then
+          add("  " .. v.open_hint, muted)
+        end
+        if v.help and v.help.key == toggle.key then
           help()
         end
       end

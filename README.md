@@ -74,9 +74,17 @@ thread ID even if the row moves to a different group.
 | Working | Inspect running or stopping turns. The shell count includes hidden local shells opened by this editor. |
 | Idle | Revisit the remaining sessions. Archived sessions are available in `:MimoriAll`. |
 | Offline | Check `:MimoriStatus` and retry with `r`. The board retains the last known rows separately. |
+| Settled | Browse the five most recently settled conversations. Open **Show N more** to see the rest or **Show less** to collapse them. |
 
-The header summarizes sessions. The age at right is time since the last
-recorded turn update. Narrow panels put the title and references on
+Use `gO` or `:MimoriOrganize` and choose **Mark settled** to move a conversation
+to the bottom of the dashboard. For a running conversation, choose **Settle on success**.
+Press Enter on **Show N more** to jump to the first additional conversation.
+Choose **Reopen** or send a new message to return to the active groups.
+
+The header summarizes active sessions. The age at right shows the time
+since the last turn update. **Settled** rows use the time you marked
+them settled for both ordering and age, falling back to the last turn
+update for older records. Narrow panels put the title and references on
 continuation lines. Use `?` for keys and `B` or Backspace for the flat list.
 Press `gC` on a parent for the full tree, including children with pending
 questions. Use `gJ` for background processes and native provider tasks.

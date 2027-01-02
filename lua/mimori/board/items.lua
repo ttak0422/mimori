@@ -11,6 +11,7 @@ local sections = {
   { id = "working", title = "Working", short = "run", icon = "▶", hl = "MimoriBoardWorking" },
   { id = "idle", title = "Idle", short = "idle", icon = "○", hl = "MimoriBoardIdle" },
   { id = "offline", title = "Offline", short = "off", icon = "!", hl = "MimoriError" },
+  { id = "settled", title = "Settled", hl = "MimoriBoardIdle" },
 }
 
 -- GitHub canonicalizes owner and repository case. Keep the original URL
@@ -142,7 +143,7 @@ local function count(n, unit)
   return tostring(n) .. " " .. unit .. (n == 1 and "" or "s")
 end
 
-local function classify(t, blocked)
+local function classify(t, blocked, visibility)
   if t.stale then
     return "offline", "Last known state"
   end
@@ -215,6 +216,9 @@ local function classify(t, blocked)
   if (t.unread_reports or 0) > 0 then
     return "waiting", "Reports ready for parent"
   end
+  if visibility == "settled" then
+    return "settled"
+  end
   if t.unread and t.status == "completed" then
     return "done"
   end
@@ -228,6 +232,12 @@ local function classify(t, blocked)
 end
 
 local function before(a, b)
+  if a.group == "settled" then
+    if a.settled_at ~= b.settled_at then
+      return a.settled_at > b.settled_at
+    end
+    return a.key < b.key
+  end
   if a.request ~= b.request then
     return a.request
   end
@@ -252,19 +262,21 @@ function M.group(snapshot, links, stale, activity, mode)
     table.insert(groups, section)
   end
   for _, t in ipairs(snapshot.threads) do
+    local visibility = status.visibility(t)
     if
       mode ~= "activity"
-      and status.visible(t)
+      and visibility
       and (not t.delegated or not t.parent or not status.find(t.parent) or status.find(t.parent).archived)
     then
       local key = status.key(t.ref)
       local work = links[key]
       local blocked = work and not stale and work.blocked
-      local group, reason, request = classify(t, blocked)
+      local group, reason, request = classify(t, blocked, visibility)
       table.insert(by_id[group].rows, {
         key = key,
         thread = t,
         group = group,
+        settled_at = group == "settled" and (t.settled_at or t.updated) or nil,
         reason = reason,
         request = request == true,
         work = work,

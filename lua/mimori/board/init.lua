@@ -56,6 +56,7 @@ end
 
 function M.new(buf, host)
   local v = { buf = buf, links = {}, checks = {} }
+  v.open_hint = vim.trim(host.hint("open", "Enter", ""))
   local workLinks = {}
   local page, timer, release, work, pr, version, minute, shells
   local mounted = {}
@@ -67,7 +68,7 @@ function M.new(buf, host)
   end
   function v.selected()
     local row = current()
-    return row and row.thread.ref
+    return row and row.thread and row.thread.ref
   end
 
   local function draw()
@@ -233,6 +234,13 @@ function M.new(buf, host)
   end
   function v.enter()
     local row = current()
+    if row and row.first_extra then
+      v.settled_expanded = not v.settled_expanded
+      v.focus = v.settled_expanded and row.first_extra or nil
+      v.help = nil
+      draw()
+      return true
+    end
     if not row or not row.entry then
       return false
     end
@@ -344,7 +352,7 @@ function M.new(buf, host)
 
   local function choose(action)
     local row = current()
-    if not row then
+    if not row or not row.thread then
       return
     end
     if row.entry then

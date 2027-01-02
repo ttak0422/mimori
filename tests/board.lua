@@ -110,6 +110,71 @@ require("mimori.client").request = function(p, q, cb)
 end
 
 local pr = "https://github.com/owner/store/pull/76"
+local function check_settled()
+  local recent = {}
+  for i = 1, 7 do
+    recent[i] = {
+      ID = "settled" .. i,
+      Title = "Finished " .. i,
+      Cwd = root,
+      Status = "completed",
+      Settled = true,
+      SettledAt = (now - i * 60) * 1000,
+      Updated = (now - (10 - i) * 3600) * 1000,
+      Pinned = i == 7,
+      Unread = i == 1,
+    }
+  end
+  -- Older snapshots have no settle time. Pins and unread replies do not
+  -- displace the conversations most recently marked settled.
+  recent[3].SettledAt, recent[3].Updated = nil, recent[3].SettledAt
+  rows.codex = {
+    running,
+    { ID = "old", Title = "Archived", Settled = true, Archived = true },
+    { ID = "later", Title = "Sleeping", Settled = true, Snoozed = true },
+    { ID = "ask", Title = "Follow up", Settled = true, Status = "failed" },
+  }
+  rows["claude-code"] = recent
+  status.refresh()
+  local body = text()
+  assert(body:find("NEEDS YOU  1") and body:find("WORKING  1") < body:find("SETTLED  7"), body)
+  assert(not body:find("Archived") and not body:find("Sleeping") and not body:find("DONE · UNSEEN"), body)
+  assert(not body:find("Finished 6") and not body:find("Finished 7"), body)
+  assert(#status.rows(status.snapshot()) == 2)
+  select_line("Review CI")
+  key(">")
+  assert(cursor():find("1m"), cursor())
+  for i = 1, 5 do
+    assert(cursor():find("Finished " .. i), cursor())
+    key("j")
+  end
+  assert(cursor():find("Show 2 more") and fn.line(".") == fn.line("$"))
+  local requests = #calls
+  key("a")
+  key("o")
+  key("<CR>")
+  assert(#calls == requests and cursor():find("Finished 6") and text():find("Show less"), text())
+  key("<CR>")
+  assert(vim.b.mimori_thread == "claude-code/settled6")
+  key("B")
+  assert(cursor():find("Finished 6"), cursor())
+  key("2j")
+  assert(cursor():find("Show less"), cursor())
+  key("<CR>")
+  assert(cursor():find("Show 2 more") and not text():find("Finished 6"))
+  recent[1].Settled, recent[1].SettledAt = false, nil
+  status.refresh()
+  assert(cursor():find("Show 1 more") and text():find("DONE · UNSEEN  1"), text())
+  recent[2].Archived = true
+  status.refresh()
+  assert(text():find("SETTLED  5") and not text():find("Show ") and fn.line(".") == 1, text())
+  key("gW")
+  assert(not text():find("SETTLED"))
+  key("gW")
+  assert(text():find("SETTLED  5") and text():find("Conversations"))
+  key("gW")
+end
+
 local function check()
   vim.o.columns, vim.o.lines = 148, 38
   mimori.setup({
@@ -369,6 +434,7 @@ local function check()
   fn.jobwait({ job }, 1500)
   key("r")
   assert(not text():find("1 shell", 1, true))
+  check_settled()
   key("q")
   assert(vim.bo.filetype ~= "mimori-board")
   assert(vim.v.errmsg == "", vim.v.errmsg)

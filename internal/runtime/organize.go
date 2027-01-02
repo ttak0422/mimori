@@ -60,6 +60,11 @@ func (s *session) applyOrganization(mode string, value bool) {
 		s.WakeEpoch++
 	}
 	if mode == "settled" {
+		if value && !s.Settled {
+			s.SettledAt = time.Now().UnixMilli()
+		} else if !value {
+			s.SettledAt = 0
+		}
 		s.Settled = value
 	} else {
 		s.Archived = value
@@ -184,7 +189,8 @@ func (m *manager) organize(s *session, q Request) Response {
 		s.Title, s.titles, s.Group = prev.Title, titles, prev.Group
 		s.OrganizeAfter, s.OrganizeRun, s.WakeEpoch = prev.OrganizeAfter, prev.OrganizeRun, prev.WakeEpoch
 		s.Snoozed, s.SnoozedUntil = prev.Snoozed, prev.SnoozedUntil
-		s.Settled, s.Pinned, s.PinOrder, s.Archived, s.Unread = prev.Settled, prev.Pinned, prev.PinOrder, prev.Archived, prev.Unread
+		s.Settled, s.SettledAt = prev.Settled, prev.SettledAt
+		s.Pinned, s.PinOrder, s.Archived, s.Unread = prev.Pinned, prev.PinOrder, prev.Archived, prev.Unread
 		return Response{Error: err.Error()}
 	}
 	out := m.view(s)

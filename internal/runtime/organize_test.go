@@ -54,6 +54,46 @@ func TestOrganizeTitlePinOrderAndGroup(t *testing.T) {
 		t.Fatal(snoozed)
 	}
 }
+
+func TestOrganizeSettledAt(t *testing.T) {
+	m := claudeFixture(t)
+	a := issue(t, m, "launch", "", Request{Cwd: t.TempDir(), Prompt: "done"})
+	done := complete(t, m, a.ID, a.RunID).Threads[0]
+	settle := Request{Run: a.RunID, Value: new(true), Options: Options{Mode: "settled"}}
+	start := time.Now().UnixMilli()
+	row := issue(t, m, "organize", a.ID, settle).Threads[0]
+	if !row.Settled || row.SettledAt < start || row.SettledAt > time.Now().UnixMilli() || row.Updated != done.Updated {
+		t.Fatal(row)
+	}
+	cold, err := load(filepath.Dir(m.file), m.provider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cold.close()
+	list := cold.handle(Request{Op: "list", Provider: m.provider})
+	if len(list.Threads) != 1 || !list.Threads[0].Settled || list.Threads[0].SettledAt != row.SettledAt {
+		t.Fatal(list)
+	}
+	if got := issue(t, m, "organize", a.ID, settle).Threads[0]; got.SettledAt != row.SettledAt {
+		t.Fatal("repeated settle changed its timestamp", got)
+	}
+	reopen := settle
+	reopen.Value = new(false)
+	cold.file = filepath.Join(cold.file, "missing", "threads.json")
+	if control(cold, "organize", a.ID, reopen).Error == "" || cold.threads[a.ID].SettledAt != row.SettledAt {
+		t.Fatal("unsaved reopen lost settlement time")
+	}
+	if got := issue(t, m, "organize", a.ID, reopen).Threads[0]; got.Settled || got.SettledAt != 0 {
+		t.Fatal(got)
+	}
+	issue(t, m, "organize", a.ID, settle)
+	reply := issue(t, m, "send", a.ID, Request{Prompt: "follow up"})
+	if got := reply.Threads[0]; got.Settled || got.SettledAt != 0 {
+		t.Fatal(got)
+	}
+	complete(t, m, a.ID, reply.RunID)
+}
+
 func TestOrganizeAfterSuccessAndStop(t *testing.T) {
 	m := claudeFixture(t)
 	for _, stop := range []bool{true, false} {
@@ -61,7 +101,7 @@ func TestOrganizeAfterSuccessAndStop(t *testing.T) {
 		awaitReview(t, m, a.ID, func(s Summary, _ Response) bool { return s.CanSteer })
 		schedule := Request{Run: a.RunID, Value: new(true), Options: Options{Mode: "settled"}}
 		early := issue(t, m, "organize", a.ID, schedule)
-		if early.Threads[0].Settled || early.Threads[0].OrganizeAfter != "settled" {
+		if early.Threads[0].Settled || early.Threads[0].SettledAt != 0 || early.Threads[0].OrganizeAfter != "settled" {
 			t.Fatal(early)
 		}
 		if stop {
@@ -72,6 +112,9 @@ func TestOrganizeAfterSuccessAndStop(t *testing.T) {
 		res := issue(t, m, "wait", a.ID, Request{Run: a.RunID, Options: Options{Timeout: 3500}})
 		row := res.Threads[0]
 		if res.Timeout || row.Settled == stop || row.OrganizeAfter != "" || !stop && (row.WakeEpoch == 0 || row.Status != turn.Completed) {
+			t.Fatal(res)
+		}
+		if stop && row.SettledAt != 0 || !stop && row.SettledAt < row.Updated {
 			t.Fatal(res)
 		}
 	}

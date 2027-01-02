@@ -73,7 +73,7 @@ type Summary struct {
 	ContextSource, ContextRun, PausedReason                                           string `json:",omitempty"`
 	ContextLimit                                                                      int    `json:",omitempty"`
 	Group, WorkspaceID, LinkedFrom, FirstResult                                       string `json:",omitempty"`
-	SnoozedUntil                                                                      int64  `json:",omitempty"`
+	SnoozedUntil, SettledAt                                                           int64  `json:",omitempty"`
 	Settled, WaitingStart, FirstNotify, Transferred, NeedInput, Deleted, TrackChanges bool   `json:",omitempty"`
 	UsedTokens, ElapsedMS, Started, RetryAt                                           int64  `json:",omitempty"`
 	ID, Title, Cwd, Native, Run, Activity                                             string
@@ -878,7 +878,7 @@ func (m *manager) startBound(s *session, q Request, forkFrom string, k turn.Key,
 	if delivery == nil {
 		next.OrganizeAfter, next.OrganizeRun = "", ""
 	}
-	next.Settled = false
+	next.Settled, next.SettledAt = false, 0
 	next.Unread = false
 	next.Status = turn.Running
 	next.Updated = time.Now().UnixMilli()

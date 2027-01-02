@@ -152,12 +152,11 @@ function M.counts(t)
   end
   return table.concat(values, " ")
 end
-function M.visible(t, all)
-  if all then
-    return true
-  end
+-- The dashboard can show settled conversations separately. Sidebar consumers
+-- still get only active conversations, including any that need attention.
+function M.visibility(t)
   if t.archived then
-    return false
+    return nil
   end
   if
     t.stale
@@ -168,9 +167,15 @@ function M.visible(t, all)
     or (t.unknown_children or 0) > 0
     or t.needs_input
   then
-    return true
+    return "active"
   end
-  return not t.settled and not t.snoozed and (t.snoozed_until or 0) <= os.time() * 1000
+  if t.snoozed or (t.snoozed_until or 0) > os.time() * 1000 then
+    return nil
+  end
+  return t.settled and "settled" or "active"
+end
+function M.visible(t, all)
+  return all or M.visibility(t) == "active"
 end
 function M.title(t)
   local pending = (t.queued or 0) > 0 and ("  +%d queued"):format(t.queued) or ""
@@ -319,6 +324,7 @@ local function apply(p, r)
         pin_order = v.PinOrder or 0,
         organize_after = clean(v.OrganizeAfter),
         settled = v.Settled or false,
+        settled_at = v.SettledAt,
         group = clean(v.Group),
         transferred = v.Transferred or false,
         external = (v.ExternalGrant or "") ~= "",
