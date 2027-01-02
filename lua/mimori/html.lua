@@ -1,4 +1,4 @@
--- Attached figures and standalone HTML use Mimori's isolated snapshots.
+-- Use Mimori's isolated snapshot until a live figure is ready.
 -- Never hand the image decoder a filename or URL from the conversation.
 local api, uv = vim.api, vim.uv
 local client = require("mimori.context.client")
@@ -100,7 +100,10 @@ local function paint(view)
   api.nvim_buf_clear_namespace(buf, ns, 0, -1)
   for _, block in ipairs(view.blocks) do
     local item = view.items[block.key]
-    if item.width and not (editing and editing >= block.first and editing <= block.last) then
+    -- Only standalone HTML has source to reveal. Attached figures occupy
+    -- a synthetic blank line even when a mouse drag enters Visual mode.
+    local reveal = not block.figure and editing and editing >= block.first and editing <= block.last
+    if item.width and not reveal then
       -- Anchor all slices to one row. Nagi pads the body of code fences,
       -- which would otherwise shift just those slices two columns right.
       if block.last > block.first then
@@ -143,6 +146,21 @@ local function store(data)
   uv.fs_unlink(path)
 end
 
+-- The snapshot remains in place if the document has expired or the host
+-- only supports bitmaps. Its token owns the optional WebKit view too.
+local function attach(view, block, item, preview)
+  if not block.figure or type(preview.attach_html) ~= "function" then
+    return
+  end
+  item.proc = client.figure_document(view.ref, block.figure, function(html)
+    item.proc = nil
+    if html and views[view.buf] == view and view.items[block.key] == item then
+      -- Match the CSS viewport used to produce the PNG.
+      preview.attach_html(item, html, 920)
+    end
+  end)
+end
+
 -- Serialize WebKit work. Reuse the image when only its row changes during
 -- streaming, and ignore a late result after a replacement or panel close.
 local function pump(view)
@@ -167,6 +185,7 @@ local function pump(view)
           preview.enqueue(item, function()
             unlink(item)
             paint(view)
+            attach(view, block, item, preview)
           end)
           preview.pump()
         end
