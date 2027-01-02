@@ -12,12 +12,10 @@ end
 
 -- Showing a selected figure can outlive an editor request. Pass only
 -- opaque references to the local CLI. HTML never becomes a command or path.
-function M.figure(ref, figure, failed)
-  local argv = {
-    cli,
+local function artifact(ref, figure)
+  return {
     "thread",
     "artifact",
-    "--show",
     "--state-dir",
     state,
     "--provider",
@@ -29,6 +27,12 @@ function M.figure(ref, figure, failed)
     "--decision",
     figure.ID,
   }
+end
+
+function M.figure(ref, figure, failed)
+  local argv = artifact(ref, figure)
+  table.insert(argv, 1, cli)
+  table.insert(argv, "--show")
   local ok = pcall(
     vim.system,
     argv,
@@ -42,6 +46,22 @@ function M.figure(ref, figure, failed)
   if not ok then
     failed("Unable to start the Mimori viewer")
   end
+end
+
+-- Keep bitmaps off the ordered Goda connection and out of periodic polls.
+function M.preview(ref, block, done)
+  local f = block.figure
+  if not f then
+    return M.run({ "preview-html" }, nil, function(result)
+      done(result and result.png)
+    end, block.source, 13000)
+  end
+  local args = artifact(ref, f)
+  vim.list_extend(args, { "--field", "preview" })
+  return M.run(args, nil, function(result)
+    local image = result and result.Figures and result.Figures[1]
+    done(image and image.ID == f.ID and image.Run == f.Run and image.Attached and image.PNG)
+  end)
 end
 
 function M.run(args, cwd, done, input, timeout)

@@ -10,11 +10,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
 
 	"github.com/ttak0422/mimori/v2/internal/application"
+	"github.com/ttak0422/mimori/v2/internal/artifact"
 	"github.com/ttak0422/mimori/v2/internal/resource"
 	rt "github.com/ttak0422/mimori/v2/internal/runtime"
 	"github.com/ttak0422/mimori/v2/internal/work"
@@ -65,12 +67,36 @@ func stateDir(dir string) (string, error) {
 	return dir, nil
 }
 
+func previewHTML(in io.Reader, out io.Writer) error {
+	source, err := limitedInput("-", in, 96<<10)
+	if err != nil {
+		return err
+	}
+	doc, err := artifact.Prepare("Inline HTML", string(source))
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	preview, err := artifact.Snapshot(ctx, doc)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(preview)
+}
+
 func run(args []string, out io.Writer) error {
 	if len(args) == 3 && args[0] == "serve" {
 		return rt.ServeWith(args[1], args[2], application.Operations())
 	}
 	if len(args) == 3 && args[0] == "serve-history" {
 		return rt.ServeForHistory(args[1], args[2], application.Operations())
+	}
+	if len(args) > 0 && args[0] == "preview-html" {
+		if len(args) != 1 {
+			return errors.New("preview-html accepts only HTML on stdin")
+		}
+		return previewHTML(os.Stdin, out)
 	}
 	if len(args) > 0 && (args[0] == "link" || args[0] == "watch") {
 		return watchCommand(args, os.Stdin, out)

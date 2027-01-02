@@ -395,16 +395,27 @@ conversation, then `i` to resume the draft.
 
 Codex and Claude Code receive a short instruction to use Markdown and
 language tags on code examples unless you request a different format.
-The chat and the history above a panel draft use Neovim's Tree-sitter
-parsers, including installed parsers for embedded languages. Markdown
-punctuation stays visible. The draft shows plain text if a parser is
-unavailable or the page needs more than 32 KiB of Markdown context.
-HTML in a message is displayed as source and never opened automatically.
+In Nagi with `:NagiInline`, Mimori passes the conversation text to
+`nagi.render` as Markdown. The session keeps its `mimori` filetype and keys.
+Tables and headings render in place. Closed `mermaid` and `html` fences
+show diagrams and static HTML previews, even when other messages contain
+image links. Nagi skips local and remote Markdown images. Incomplete fences
+stay visible as source while the reply streams. Mimori suspends previews
+while a decision is pending so the entire request stays readable.
+
+The Darwin Nix build also previews standalone HTML blocks and attached
+figures using Mimori's isolated viewer. Use `:MimoriFigures` to interact
+with a figure. Older Nagi builds use the Markdown preview and Mimori's
+HTML snapshots, and show source for transcripts with image references.
+
+Other Neovim clients and the history above a panel draft use Tree-sitter
+highlighting, including installed parsers for embedded languages. The draft
+shows plain text if a parser is unavailable or the page needs more than
+32 KiB of Markdown context.
 
 Select lines and press `gM` to read that selection, or use `gA` for a complete
 assistant answer. The disposable Markdown split leaves the chat and draft
-intact. Press `q` to return. If Nagi is available, the reader can render
-tables and Mermaid. Image references keep the reader in source mode.
+intact. Press `q` to return. The reader also supports Nagi previews.
 Use `gL` to choose an older run. On the Darwin Nix build, `gF` opens an
 explicitly selected figure from the assistant in an isolated viewer.
 Dashboard rendering always stays inside Neovim.

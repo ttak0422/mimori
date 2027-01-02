@@ -23,6 +23,15 @@ python3 tests/bench_orchestration.py ./result-mimori/bin/mimori-goda --samples 2
 python3 tests/bench_work_board.py ./result-mimori/bin/mimori
 ```
 
+To test Nagi integration, set `NAGI_RUNTIME` to the application's
+`Contents/MacOS/Runtime` directory or a Nagi checkout's `src/Nagi/Runtime`.
+These checks use Nagi's Lua layout code with simulated native callbacks.
+
+```sh
+nvim -u NONE -i NONE -n --headless -l tests/nagi_session.lua "$PWD" "$NAGI_RUNTIME"
+nvim -u NONE -i NONE -n --headless -l tests/nagi_reader.lua "$PWD" "$NAGI_RUNTIME"
+```
+
 The [provider probes](../scripts/provider-probes/README.md) use the real Codex CLI
 and the SDK's Claude Code CLI with loopback responses. All four combinations
 of review owner and child ran in default and Plan modes. The probes check

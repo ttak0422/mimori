@@ -19,6 +19,7 @@ func TestRejectReferencesAndActiveHTML(t *testing.T) {
 	for _, s := range []string{
 		"<script>alert(1)</script>", `<svg onload=alert(1)></svg>`, `<svg><use xlink:href="/tmp/a"/></svg>`,
 		`<img src="https://example.com">`, `<iframe srcdoc='ok'></iframe>`, `<meta http-equiv="refresh" content="0">`,
+		`<meta name="viewport" content="0" http-equiv="refresh">`, `<meta charset="utf-8" onload="bad()">`,
 		`<style>@import "https://example.com";</style>`, `<style>.x{color:u\72l(x)}</style>`, `<div style="background:u&#114;l(file:///x)">`,
 		`<form></form>`, `<base href="https://example.org/">`, `<input type=file>`, `<input>`,
 		`<svg><path fill="url('/tmp/x')"/></svg>`, `<a href="mimori://app">`, strings.Repeat("<p>.</p>", 2100), strings.Repeat("<div>", 60), strings.Repeat("a", 96<<10+1),
@@ -32,6 +33,13 @@ func TestRejectReferencesAndActiveHTML(t *testing.T) {
 	}
 	doc, err := Prepare("変化", `<h2>Label</h2><details><summary>More</summary>yes</details><input type=range id=x><output for=x data-factor=5></output><svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="3"/></svg>`)
 	if err != nil || !strings.HasPrefix(doc.HTML, prefix) || !strings.Contains(doc.HTML, "data-factor") {
+		t.Fatal(err, doc)
+	}
+}
+
+func TestHTMLDocumentUsesViewerMetadata(t *testing.T) {
+	doc, err := Prepare("inline", `<!doctype html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width"><style>p{color:blue}</style></head><body><p>開始</p></body></html>`)
+	if err != nil || !strings.HasPrefix(doc.HTML, prefix) || strings.Count(doc.HTML, "<meta") != strings.Count(prefix, "<meta") || !strings.Contains(doc.HTML, "<p>開始</p>") {
 		t.Fatal(err, doc)
 	}
 }

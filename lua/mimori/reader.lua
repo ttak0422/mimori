@@ -1,6 +1,7 @@
 -- A disposable reader has its own filetype, selection and scroll position.
 -- Keep the live conversation, draft and pending decisions untouched.
 local api = vim.api
+local nagi = require("mimori.nagi")
 local M = {}
 
 local function warn(msg)
@@ -14,33 +15,7 @@ function M.origin()
   end
 end
 
--- Nagi resolves Markdown image references against the current directory,
--- including shortcut references. Never pass a document containing resource
--- syntax to a renderer without a per-buffer no-external-resources contract.
-function M.safe(text)
-  local lower = text:lower()
-  for _, pattern in ipairs({
-    "!%s*%[",
-    "<%s*img",
-    "<%s*image",
-    "<%s*object",
-    "<%s*source",
-    "<%s*iframe",
-    "url%s*%(",
-    "file:",
-    "includegraphics",
-    "<%s*script",
-    "data:image",
-    "%[%[",
-  }) do
-    if lower:find(pattern) then
-      return false
-    end
-  end
-  return not (
-    lower:find("mermaid", 1, true) and (lower:find("://", 1, true) or lower:find("img%s*:") or lower:find("%%{init"))
-  )
-end
+M.safe = nagi.safe
 
 function M.show(text, title, markdown)
   if not text or text == "" then
@@ -62,11 +37,16 @@ function M.show(text, title, markdown)
   if markdown then
     vim.cmd("noautocmd setlocal filetype=markdown")
     pcall(vim.treesitter.start, target, "markdown")
-    if vim.fn.exists(":NagiMarkdown") == 2 and M.safe(text) then
-      local ok = pcall(vim.cmd, "NagiMarkdown")
-      if not ok then
-        vim.b[target].nagi_markdown_disabled = true
-      end
+    local stop = api.nvim_buf_line_count(target)
+    local preview
+    if nagi.inline() then
+      preview = nagi.refresh(target, true, 0, stop)
+    elseif vim.fn.exists(":NagiMarkdown") == 2 and M.safe(text) then
+      preview = pcall(vim.cmd, "NagiMarkdown")
+    end
+    if preview then
+      vim.b[target].nagi_markdown_disabled = nil
+      require("mimori.html").display(target, nil, {}, 0, stop, text)
     end
   end
   local function close()

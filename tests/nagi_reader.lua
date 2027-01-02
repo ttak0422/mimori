@@ -6,13 +6,18 @@ vim.g.nagi = true
 _G.nagi = { g = { markdown_auto = true } }
 local api = vim.api
 local preview = {}
+local completed = 0
 local notify, request = vim.rpcnotify, vim.rpcrequest
 vim.rpcnotify = function(channel, method, ...)
   if channel == 1 and method:match("^nagi_") then
     if method == "nagi_preview" then
-      local _, source, _, _, kind = ...
+      local id, source, _, _, kind = ...
       assert(kind == "mermaid", "unexpected " .. tostring(kind) .. " request")
       table.insert(preview, source)
+      vim.schedule(function()
+        nagi._preview_ready(id, 640, 210)
+        completed = completed + 1
+      end)
     end
     return true
   end
@@ -60,7 +65,7 @@ assert(
 )
 assert(
   vim.wait(3000, function()
-    return #preview > 0
+    return completed == 1
   end, 5),
   "Mermaid never reached the native request boundary"
 )
@@ -85,10 +90,21 @@ for _, text in ipairs({
   '~~~mermaid\nflowchart LR\nA@{img: "x.svg"}\n~~~',
 }) do
   local b = reader.show(text, "Source", true)
-  assert(vim.b[b].nagi_markdown_disabled and vim.fn.exists("#NagiMarkdown" .. b) == 0)
+  if nagi.render then
+    -- Inline mode ignores image references but can still draw diagrams.
+    local ranges = api.nvim_get_namespaces()["nagi.inline.ranges"]
+    assert(#api.nvim_buf_get_extmarks(b, ranges, 0, -1, {}) == 1)
+    if text:find("mermaid", 1, true) then
+      assert(vim.wait(1000, function()
+        return completed == 2
+      end))
+    end
+  else
+    assert(vim.b[b].nagi_markdown_disabled and vim.fn.exists("#NagiMarkdown" .. b) == 0)
+  end
   assert(vim.deep_equal(api.nvim_buf_get_lines(b, 0, -1, false), vim.split(text, "\n", { plain = true })))
   close(b)
 end
-assert(#preview == 1)
+assert(#preview == (nagi.render and 2 or 1))
 vim.rpcnotify, vim.rpcrequest = notify, request
 print("Nagi Markdown · exact selected answer, table, Mermaid, no image loads, return to chat")

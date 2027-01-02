@@ -10,7 +10,7 @@ import (
 	"github.com/ttak0422/mimori/v2/internal/turn"
 )
 
-const figureInstructions = `When an interactive comparison or diagram substantially helps, keep an independent text answer and optionally attach a figure. Call mimori_html_preview with a short title and self-contained inline HTML, inspect the image, then mimori_html_render with that exact id. No files, links, scripts or external assets. Use details, static SVG, CSS, or input type=range with id and output for=thatID (optional data-factor multiplier), data-bar=thatID for a live width. The viewer only opens on a user's selection. If unavailable, use Markdown.`
+const figureInstructions = `When an interactive comparison or diagram substantially helps, keep an independent text answer and optionally attach a figure. Call mimori_html_preview with a short title and self-contained inline HTML, inspect the image, then mimori_html_render with that exact id. No files, links, scripts or external assets. Use details, static SVG, CSS, or input type=range with id and output for=thatID (optional data-factor multiplier), data-bar=thatID for a live width. Supported clients show the preview inline after your answer. The interactive viewer opens only on a user's selection. If unavailable, use Markdown.`
 
 var figureTools = []reviewTool{
 	spec("mimori_html_preview", "Validate and preview a self-contained figure of at most 96 KiB. The image and temporary id are private to this run.", "title", "html"),
@@ -24,16 +24,22 @@ type Figure struct {
 	Height         int
 	Expires        int64
 	Attached       bool
+	Line           int                `json:",omitempty"` // After this 1-based transcript line, or -1 if no longer visible.
+	PNG            []byte             `json:",omitempty"`
 	Document       *artifact.Document `json:",omitempty"`
 }
 
 func (r *run) htmlEnabled() bool {
 	return r.mayReview() && artifact.Available()
 }
+func (s *session) removeFigure(id string) {
+	delete(s.figures, id)
+	delete(s.text.figureLines, id)
+}
 func (s *session) expireFigures(now int64) {
 	for id, f := range s.figures {
 		if f.Expires <= now {
-			delete(s.figures, id)
+			s.removeFigure(id)
 		}
 	}
 }
@@ -44,7 +50,8 @@ func (s *session) figureList(run string) []Figure {
 		if !f.Attached || f.Expires <= now || (run != "" && run != f.Run) {
 			continue
 		}
-		f.Document = nil
+		f.Document, f.PNG = nil, nil
+		f.Line = s.text.figureLine(f.ID)
 		out = append(out, f)
 	}
 	slices.SortFunc(out, func(a, b Figure) int {
@@ -67,11 +74,16 @@ func (s *session) figure(q Request) Response {
 		return Response{Error: "figure expired or belongs to another run"}
 	}
 	if q.Action == "discard-artifact" {
-		delete(s.figures, f.ID)
+		s.removeFigure(f.ID)
 		return out
 	}
-	v := *f.Document
-	f.Document = &v
+	if q.Field == "preview" {
+		f.Document = nil
+		f.PNG = slices.Clone(f.PNG)
+	} else {
+		v := *f.Document
+		f.Document, f.PNG = &v, nil
+	}
 	out.Figures = []Figure{f}
 	return out
 }
@@ -103,6 +115,7 @@ func (r *run) figureTool(name string, args map[string]string) toolResponse {
 			f.Attached = true
 			f.Expires = now.Add(time.Hour).UnixMilli()
 			s.figures[f.ID] = f
+			s.text.followFigure(f.ID)
 			r.signal()
 		}
 		return toolResult(fields{"id": f.ID, "attached": true, "expires": f.Expires}, nil)
@@ -131,10 +144,10 @@ func (r *run) figureTool(name string, args map[string]string) toolResponse {
 	id := "figure-" + digest([]any{r.key, doc})[:32]
 	f, ok := s.figures[id]
 	if !ok {
-		f = Figure{ID: id, Run: r.key.Turn, Title: doc.Title, Document: &doc, Height: preview.Height, Expires: time.Now().Add(10 * time.Minute).UnixMilli()}
+		f = Figure{ID: id, Run: r.key.Turn, Title: doc.Title, Document: &doc, PNG: preview.PNG, Height: preview.Height, Expires: time.Now().Add(10 * time.Minute).UnixMilli()}
 		s.figures[id] = f
 	}
-	res := toolResult(fields{"id": id, "height": preview.Height, "expires": f.Expires}, nil)
-	res.Image = preview.PNG
+	res := toolResult(fields{"id": id, "height": f.Height, "expires": f.Expires}, nil)
+	res.Image = f.PNG
 	return res
 }

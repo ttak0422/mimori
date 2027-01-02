@@ -10,6 +10,8 @@ local profiles = require("mimori.profiles")
 local queue = require("mimori.queue")
 local agents = require("mimori.agents")
 local reader = require("mimori.reader")
+local nagi = require("mimori.nagi")
+local html = require("mimori.html")
 local input_view = require("mimori.scrollback")
 local status = require("mimori.status")
 local voice = require("mimori.voice")
@@ -172,7 +174,8 @@ local function render(buf, lines, highlights, follow)
   while first <= #lines and lines[first] == old[first] do
     first = first + 1
   end
-  if first <= #lines or first <= #old then
+  local changed = first <= #lines or first <= #old
+  if changed then
     vim.bo[buf].modifiable = true
     api.nvim_buf_set_lines(buf, first - 1, -1, false, vim.list_slice(lines, first))
     vim.bo[buf].modifiable = false
@@ -184,11 +187,14 @@ local function render(buf, lines, highlights, follow)
   for win in pairs(windows) do
     show_latest(win, buf)
   end
+  return changed
 end
-local function add_text(lines, text)
-  for _, line in ipairs(vim.split(text, "\n", { plain = true })) do
-    table.insert(lines, (line:gsub("[%z\1-\8\11-\31\127]", " ")))
+local function text_lines(text)
+  local lines = vim.split(text, "\n", { plain = true })
+  for i, line in ipairs(lines) do
+    lines[i] = line:gsub("[%z\1-\8\11-\31\127]", " ")
   end
+  return lines
 end
 
 function M.list_work(project, done)
@@ -341,6 +347,35 @@ local function panel_reply(ref)
   end
 end
 
+-- Figure positions refer to the daemon's transcript, before the session
+-- header or any pending prompts. Never infer a turn from a role-like line.
+local function add_transcript(lines, marks, text, provider, figures)
+  local after, images = {}, {}
+  for _, f in ipairs(figures or {}) do
+    if f.Line and f.Line > 0 then
+      after[f.Line] = after[f.Line] or {}
+      table.insert(after[f.Line], f)
+    end
+  end
+  for i, line in ipairs(text_lines(text)) do
+    table.insert(lines, line)
+    if line == "You" or line == "You · Steer" or line == "Review request" or line == provider then
+      marks[#lines] = "MimoriRole"
+    end
+    if after[i] then
+      for _, f in ipairs(after[i]) do
+        table.insert(lines, "")
+        table.insert(lines, "Figure  " .. clean(f.Title) .. hint("figures", "gF", "open"))
+        marks[#lines] = "MimoriMuted"
+        table.insert(lines, "")
+        images[#images + 1] = { first = #lines - 1, last = #lines - 1, figure = f }
+        table.insert(lines, "")
+      end
+    end
+  end
+  return images
+end
+
 local function draw_chat(c)
   local reply = panel_reply(c.ref)
   if not reply and not visible(c.buf) then
@@ -348,6 +383,8 @@ local function draw_chat(c)
   end
   local row = status.find(c.ref)
   local d = c.data or {}
+  local figures = d.Figures or {}
+  local inline = not reply and nagi.available() and (d.Text or "") ~= "" and #figures > 0 and (figures[1].Line or 0) > 0
   local label, hl = "Loading", "MimoriMuted"
   if row then
     label, hl = status.label(row)
@@ -398,9 +435,9 @@ local function draw_chat(c)
       table.insert(lines, relation .. (parent and parent.title or row.parent.id))
       marks[#lines] = "MimoriMuted"
     end
-    if d.Figures and #d.Figures > 0 then
-      local extra = #d.Figures > 1 and ("  +%d"):format(#d.Figures - 1) or ""
-      table.insert(lines, "Figure  " .. clean(d.Figures[1].Title) .. extra .. hint("figures", "gF", "open"))
+    if #figures > 0 and not inline then
+      local extra = #figures > 1 and ("  +%d"):format(#figures - 1) or ""
+      table.insert(lines, "Figure  " .. clean(figures[1].Title) .. extra .. hint("figures", "gF", "open"))
       marks[#lines] = "MimoriMuted"
     end
     local counts = status.counts(row)
@@ -446,15 +483,9 @@ local function draw_chat(c)
   if #lines > 0 then
     table.insert(lines, "")
   end
+  local first, images = #lines, {}
   if (d.Text or "") ~= "" then
-    local first = #lines + 1
-    add_text(lines, d.Text)
-    for i = first, #lines do
-      local line = lines[i]
-      if line == "You" or line == "You · Steer" or line == "Review request" or line == profile.provider then
-        marks[i] = "MimoriRole"
-      end
-    end
+    images = add_transcript(lines, marks, d.Text, profile.provider, inline and figures)
   elseif not c.data then
     table.insert(lines, "Loading conversation…")
   elseif c.error then
@@ -472,6 +503,7 @@ local function draw_chat(c)
   elseif row and row.run == "" then
     table.insert(lines, "No conversation history saved in Mimori.")
   end
+  local stop = #lines
   if c.activity and c.activity ~= "" then
     table.insert(lines, clean(c.activity))
     marks[#lines] = "MimoriMuted"
@@ -514,9 +546,9 @@ local function draw_chat(c)
       (prompt.Secret and "Private input" or question and "Question" or "Approval") .. "  ·  " .. #pending .. " pending"
     )
     marks[#lines] = "MimoriWaiting"
-    add_text(lines, prompt.Text)
+    vim.list_extend(lines, text_lines(prompt.Text))
     for _, q in ipairs(prompt.Questions or {}) do
-      add_text(lines, q.Text)
+      vim.list_extend(lines, text_lines(q.Text))
     end
     local accept = opts.keys.allow == false and ""
       or (opts.keys.allow or "y") .. (prompt.Secret and " provide once" or question and " answer" or " allow once")
@@ -529,14 +561,18 @@ local function draw_chat(c)
   if #lines == 0 then
     lines[1], marks[1] = label, hl
   end
+  -- Keep pending decisions literal, including any commands or code examples.
+  local preview = nagi.prepare(c.buf, lines, #pending > 0 or (d.Text or "") == "")
+  -- A reply can open straight from the list. Its virtual history borrows
+  -- Markdown highlighting from the hidden conversation.
+  local changed = render(c.buf, lines, marks, not reply)
   if reply then
     local kind = reply.btw and "BTW" or row and row.run ~= "" and "Queue" or "Reply"
-    -- A reply may have opened directly from the list. Keep the hidden
-    -- conversation current so the draft can borrow its Markdown syntax.
-    render(c.buf, lines, marks, false)
     scrollback.show(reply.buf, lines, marks, kind .. (reply.plan and " · Plan" or ""), c.buf)
+  elseif preview and nagi.refresh(c.buf, changed, first, stop) then
+    html.display(c.buf, c.ref, images, first, stop, d.Text)
   else
-    render(c.buf, lines, marks, true)
+    html.clear(c.buf)
   end
 end
 function M.detail(ref, response)
@@ -972,6 +1008,9 @@ local function chat_for(ref)
     c = { buf = buffer("chat/" .. k, "mimori"), ref = vim.deepcopy(ref) }
     vim.b[c.buf].mimori_thread = k
     chats[k] = c
+    nagi.on_show(c.buf, group, function()
+      draw_chat(c)
+    end)
     common(c.buf)
     bind(c.buf, "steer", "<C-CR>", M.steer)
     bind(c.buf, "markdown", "gM", function()
@@ -2203,6 +2242,9 @@ function M.setup(config)
   opts = config
   context.setup(config)
   group = api.nvim_create_augroup("MimoriUI", { clear = true })
+  if nagi.available() then
+    html.setup(group)
+  end
   api.nvim_create_autocmd("WinClosed", {
     group = group,
     callback = function(args)

@@ -1,5 +1,5 @@
-// Package artifact accepts only self-contained, bounded HTML. It never
-// interprets fenced chat text, tool output or a model-supplied file path.
+// Package artifact validates self-contained, bounded HTML for the isolated
+// viewer. It never reads a model-supplied file path.
 package artifact
 
 import (
@@ -87,6 +87,11 @@ func Prepare(title, source string) (Document, error) {
 		}
 		if node.Type == html.ElementNode {
 			tag := strings.ToLower(node.Data)
+			// A complete HTML example may specify its own UTF-8 encoding
+			// or viewport. Omit these when rebuilding the viewer's head.
+			if tag == "meta" && node.Parent == head && layoutMetadata(node.Attr) {
+				return nil
+			}
 			if !tags[tag] {
 				return fmt.Errorf("unsupported HTML element %q", tag)
 			}
@@ -134,6 +139,9 @@ func Prepare(title, source string) (Document, error) {
 	var b bytes.Buffer
 	b.WriteString(prefix)
 	for v := head.FirstChild; v != nil; v = v.NextSibling {
+		if v.Type == html.ElementNode && v.Data == "meta" {
+			continue
+		}
 		if err := html.Render(&b, v); err != nil {
 			return zero, err
 		}
@@ -147,6 +155,22 @@ func Prepare(title, source string) (Document, error) {
 		return zero, errors.New("document too large after normalization")
 	}
 	return Document{Title: title, HTML: b.String()}, nil
+}
+
+func layoutMetadata(attrs []html.Attribute) bool {
+	var viewport bool
+	for _, a := range attrs {
+		switch a.Key {
+		case "charset":
+			return len(attrs) == 1 && strings.EqualFold(a.Val, "utf-8")
+		case "name":
+			viewport = strings.EqualFold(a.Val, "viewport")
+		case "content":
+		default:
+			return false
+		}
+	}
+	return viewport
 }
 
 func command(ctx context.Context, doc Document, mode string) (*exec.Cmd, func(), error) {

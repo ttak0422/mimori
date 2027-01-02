@@ -1042,8 +1042,13 @@ func (r *run) finish(status turn.Status, prompt string, err error) {
 	}
 	r.s.Status = r.state.Snapshot().Status
 	for id, f := range r.s.figures {
-		if f.Run == r.key.Turn && (!f.Attached || stopped || err != nil || r.s.Status != turn.Completed) {
-			delete(r.s.figures, id)
+		if f.Run != r.key.Turn {
+			continue
+		}
+		if !f.Attached || stopped || err != nil || r.s.Status != turn.Completed {
+			r.s.removeFigure(id)
+		} else {
+			r.s.text.pinFigure(id)
 		}
 	}
 	// A login or quota failure may arrive after send was accepted. Keep

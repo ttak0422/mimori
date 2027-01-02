@@ -4,14 +4,56 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/png"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/ttak0422/mimori/v2/internal/artifact"
 	"github.com/ttak0422/mimori/v2/internal/work"
 )
+
+func TestPreviewHTML(t *testing.T) {
+	var bitmap, out bytes.Buffer
+	if err := png.Encode(&bitmap, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(artifact.Preview{Height: 180, PNG: bitmap.Bytes()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := artifact.Viewer
+	t.Cleanup(func() { artifact.Viewer = old })
+	artifact.Viewer = filepath.Join(t.TempDir(), "viewer")
+	script := `#!/bin/sh
+test "$#" = 1 && test "$1" = --preview || exit 1
+IFS= read -r doc
+case "$doc" in
+  *Content-Security-Policy*'<h1>Example</h1>'*) echo '` + string(want) + `' ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(artifact.Viewer, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const source = "<h1>Example</h1>"
+	for _, arg := range []string{"--show", "example.html"} {
+		if err := run([]string{"preview-html", arg}, &out); err == nil || out.Len() != 0 {
+			t.Fatalf("accepted argument %q", arg)
+		}
+	}
+	for _, s := range []string{"", source + "<script>bad()</script>", source + strings.Repeat("x", 96<<10)} {
+		if err := previewHTML(strings.NewReader(s), &out); err == nil || out.Len() != 0 {
+			t.Fatalf("accepted invalid HTML of length %d", len(s))
+		}
+	}
+	if err := previewHTML(strings.NewReader(source), &out); err != nil || !bytes.Equal(bytes.TrimSpace(out.Bytes()), want) {
+		t.Fatalf("preview: %s, %v", out.Bytes(), err)
+	}
+}
 
 func TestWorkCLI(t *testing.T) {
 	root := t.TempDir()
